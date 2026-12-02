@@ -74,6 +74,8 @@ from mixpanel_headless._internal.bookmark_builders import (
     build_group_section,
     build_time_comparison,
     build_time_section,
+    normalize_null_behavior_show_types,
+    normalize_null_show_types_in_dashboard_content,
     patch_custom_property_filters_for_transform,
 )
 from mixpanel_headless._internal.bookmark_schema import (
@@ -5134,8 +5136,16 @@ class Workspace:
             )
             ```
         """
+        request_body = params.model_dump(exclude_none=True)
+        # Inline reports must not carry a null show-clause type, which the
+        # Query API refuses when the dashboard renders the card.
+        for row in request_body.get("rows", []):
+            row["contents"] = [
+                normalize_null_show_types_in_dashboard_content(item)
+                for item in row["contents"]
+            ]
         client = self._require_api_client()
-        raw = client.create_dashboard(params.model_dump(exclude_none=True))
+        raw = client.create_dashboard(request_body)
         if raw is None:
             raise MixpanelHeadlessError(
                 "API returned empty response for create_dashboard",
@@ -5201,10 +5211,13 @@ class Workspace:
             )
             ```
         """
+        request_body = params.model_dump(exclude_none=True)
+        if "content" in request_body:
+            request_body["content"] = normalize_null_show_types_in_dashboard_content(
+                request_body["content"]
+            )
         client = self._require_api_client()
-        raw = client.update_dashboard(
-            dashboard_id, params.model_dump(exclude_none=True)
-        )
+        raw = client.update_dashboard(dashboard_id, request_body)
         if raw is None:
             raise MixpanelHeadlessError(
                 "API returned empty response for update_dashboard",
@@ -5867,8 +5880,9 @@ class Workspace:
         # of Mixpanel's bookmark schema — catches malformed shapes
         # client-side before they're persisted with garbage that only
         # surfaces later at chart-render time.
+        normalized_params = normalize_null_behavior_show_types(params.params)
         schema_errors = self._validate_bookmark_params_schema(
-            params.params, params.bookmark_type
+            normalized_params, params.bookmark_type
         )
         if any(e.severity == "error" for e in schema_errors):
             raise BookmarkValidationError(schema_errors)
@@ -5880,9 +5894,9 @@ class Workspace:
             )
 
         client = self._require_api_client()
-        raw = client.create_bookmark(
-            params.model_dump(by_alias=True, exclude_none=True)
-        )
+        request_body = params.model_dump(by_alias=True, exclude_none=True)
+        request_body["params"] = normalized_params
+        raw = client.create_bookmark(request_body)
         if raw is None:
             raise MixpanelHeadlessError(
                 "API returned empty response for create_bookmark",
@@ -5966,9 +5980,14 @@ class Workspace:
         # not flagged. Catches the same malformations the create-path
         # catches on the keys that ARE present (chartType typos,
         # missing colSortAttrs, extra segmentation field, etc.).
-        if params.params is not None:
+        normalized_params = (
+            normalize_null_behavior_show_types(params.params)
+            if params.params is not None
+            else None
+        )
+        if normalized_params is not None:
             schema_errors = self._validate_bookmark_params_schema(
-                params.params, bookmark_type=None, partial=True
+                normalized_params, bookmark_type=None, partial=True
             )
             if any(e.severity == "error" for e in schema_errors):
                 raise BookmarkValidationError(schema_errors)
@@ -5980,7 +5999,10 @@ class Workspace:
                 )
 
         client = self._require_api_client()
-        raw = client.update_bookmark(bookmark_id, params.model_dump(exclude_none=True))
+        request_body = params.model_dump(exclude_none=True)
+        if normalized_params is not None:
+            request_body["params"] = normalized_params
+        raw = client.update_bookmark(bookmark_id, request_body)
         if raw is None:
             raise MixpanelHeadlessError(
                 "API returned empty response for update_bookmark",
@@ -6049,8 +6071,14 @@ class Workspace:
             ])
             ```
         """
+        request_entries = [entry.model_dump(exclude_none=True) for entry in entries]
+        for request_entry in request_entries:
+            if "params" in request_entry:
+                request_entry["params"] = normalize_null_behavior_show_types(
+                    request_entry["params"]
+                )
         client = self._require_api_client()
-        client.bulk_update_bookmarks([e.model_dump(exclude_none=True) for e in entries])
+        client.bulk_update_bookmarks(request_entries)
 
     def bookmark_linked_dashboard_ids(self, bookmark_id: int) -> list[int]:
         """Get dashboard IDs linked to a bookmark.
@@ -13314,6 +13342,7 @@ class Workspace:
             ```
         """
         raw_params, resolved_type = self._report_link_inputs(params, report_type)
+        raw_params = normalize_null_behavior_show_types(raw_params)
 
         if validate:
             schema_errors = self._validate_bookmark_params_schema(

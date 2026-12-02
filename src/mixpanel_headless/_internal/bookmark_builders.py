@@ -9,6 +9,7 @@ These are internal helpers — import from ``mixpanel_headless._internal.bookmar
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
 from datetime import date
 from typing import Any, Literal, cast
@@ -941,3 +942,159 @@ def build_time_comparison(tc: TimeComparison) -> dict[str, str]:
             )
         value = tc.date
     return {"type": tc.type, "value": value}
+
+
+def _metric_type_if_null(clause: Any) -> Any:
+    """Return a copy of ``clause`` with ``type: "metric"`` when its type is null.
+
+    Args:
+        clause: One show clause or formula operand, of any shape.
+
+    Returns:
+        A copy with ``type`` set to ``"metric"`` when ``clause`` is a dict
+        whose ``type`` key is present and ``None``; otherwise ``clause``
+        itself.
+    """
+    if isinstance(clause, dict) and "type" in clause and clause["type"] is None:
+        return {**clause, "type": "metric"}
+    return clause
+
+
+def _normalize_show_clause(clause: Any) -> Any:
+    """Fix the null types the Query API refuses in one top-level show clause.
+
+    The Query API picks the clause model the way ``show_clause_discriminator``
+    does: a ``formula`` key or ``type == "formula"`` selects the formula
+    model, whose ``type`` may be null. ``type == "warehouse"`` selects the
+    warehouse model. Every other clause, including a saved-metric reference
+    (``id`` and no ``behavior``), is a behavior clause, whose ``type`` must
+    be ``"metric"``. The operands of a formula (``referencedMetrics``) are
+    behavior clauses too.
+
+    Args:
+        clause: One entry of ``sections.show``, of any shape.
+
+    Returns:
+        ``clause`` itself when nothing needs fixing, otherwise a fixed copy.
+    """
+    if not isinstance(clause, dict):
+        return clause
+    if clause.get("type") != "formula" and "formula" not in clause:
+        return _metric_type_if_null(clause)
+    operands = clause.get("referencedMetrics")
+    if not isinstance(operands, list):
+        return clause
+    fixed = [_metric_type_if_null(operand) for operand in operands]
+    if all(new is old for new, old in zip(fixed, operands, strict=True)):
+        return clause
+    return {**clause, "referencedMetrics": fixed}
+
+
+def normalize_null_behavior_show_types(params: dict[str, Any]) -> dict[str, Any]:
+    """Replace an explicit ``type: null`` on behavior show clauses with ``"metric"``.
+
+    The Query API refuses ``type: null`` on a behavior show clause with a
+    400 ("Input should be 'metric'"), although the bookmark endpoint saves
+    it. The saved report then shows an error in the Mixpanel UI. Raw params
+    written by hand, copied from the UI, or read back from a saved report
+    can carry that null.
+
+    A top-level clause counts as a behavior clause when it has no
+    ``formula`` key and its ``type`` is not ``"formula"``. This covers a
+    saved-metric reference. Each operand in a formula's
+    ``referencedMetrics`` counts as one too. A clause whose ``type`` key is
+    absent or set, the null type of a formula clause, and every other null
+    in ``params`` stay as they are.
+
+    Args:
+        params: Bookmark ``params`` dict. It is never mutated.
+
+    Returns:
+        ``params`` itself when nothing needs fixing, otherwise a copy with
+        the affected show clauses (and their ancestors) replaced by
+        normalised copies.
+
+    Example:
+        ```python
+        fixed = normalize_null_behavior_show_types(
+            {"sections": {"show": [{"type": None, "behavior": {"type": "funnel"}}]}}
+        )
+        # {"sections": {"show": [{"type": "metric", "behavior": {...}}]}}
+        ```
+    """
+    sections = params.get("sections")
+    if not isinstance(sections, dict):
+        return params
+    show = sections.get("show")
+    if not isinstance(show, list):
+        return params
+
+    normalized_show = [_normalize_show_clause(clause) for clause in show]
+    if all(new is old for new, old in zip(normalized_show, show, strict=True)):
+        return params
+    return {**params, "sections": {**sections, "show": normalized_show}}
+
+
+def normalize_null_show_types_in_dashboard_content(content: Any) -> Any:
+    """Fix null show-clause types in the inline report of one dashboard item.
+
+    A dashboard content item of type ``report`` carries a new report as
+    ``content_params.bookmark.params``, either as a dict or as a JSON
+    string. This applies :func:`normalize_null_behavior_show_types` to
+    those params. A JSON string comes back as a JSON string.
+
+    Args:
+        content: One dashboard content item: an entry of a row's
+            ``contents`` for ``create_dashboard``, or the ``content`` of
+            ``update_dashboard``. It is never mutated.
+
+    Returns:
+        ``content`` itself when it holds no inline params that need fixing
+        (including a text card, or params that are not a JSON object),
+        otherwise a copy with the fixed params.
+
+    Example:
+        ```python
+        content = {
+            "content_type": "report",
+            "content_params": {"bookmark": {"name": "Funnel", "params": raw_json}},
+        }
+        fixed = normalize_null_show_types_in_dashboard_content(content)
+        ```
+    """
+    if not isinstance(content, dict):
+        return content
+    content_params = content.get("content_params")
+    if not isinstance(content_params, dict):
+        return content
+    bookmark = content_params.get("bookmark")
+    if not isinstance(bookmark, dict):
+        return content
+    raw = bookmark.get("params")
+
+    new_params: dict[str, Any] | str
+    if isinstance(raw, dict):
+        new_params = normalize_null_behavior_show_types(raw)
+        if new_params is raw:
+            return content
+    elif isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except ValueError:
+            return content
+        if not isinstance(parsed, dict):
+            return content
+        fixed = normalize_null_behavior_show_types(parsed)
+        if fixed is parsed:
+            return content
+        new_params = json.dumps(fixed)
+    else:
+        return content
+
+    return {
+        **content,
+        "content_params": {
+            **content_params,
+            "bookmark": {**bookmark, "params": new_params},
+        },
+    }

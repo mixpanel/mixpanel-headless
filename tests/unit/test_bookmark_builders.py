@@ -7,6 +7,7 @@ date ranges, filter sections, group sections, and filter entries.
 
 from __future__ import annotations
 
+import json
 from datetime import date
 from typing import Any
 from unittest.mock import patch
@@ -19,6 +20,8 @@ from mixpanel_headless._internal.bookmark_builders import (
     build_filter_section,
     build_group_section,
     build_time_section,
+    normalize_null_behavior_show_types,
+    normalize_null_show_types_in_dashboard_content,
     patch_custom_property_filters_for_transform,
 )
 from mixpanel_headless.exceptions import ParamTypeError, ParamValidationError
@@ -1421,3 +1424,213 @@ class TestCodedFlowPropertyFilterCodes:
         with pytest.raises(ParamTypeError) as excinfo:
             build_flow_property_filter([f])
         assert excinfo.value.code == "BB3_FLOW_PROPERTY_FILTER_TYPE"
+
+
+class TestNormalizeNullBehaviorShowTypes:
+    """normalize_null_behavior_show_types fixes the null types the Query API refuses.
+
+    The Query API reads a show clause with no ``formula`` key and a type
+    other than ``"formula"`` or ``"warehouse"`` as a ``BehaviorShowClause``,
+    whose ``type`` must be ``"metric"``. A formula operand in
+    ``referencedMetrics`` is a ``BehaviorShowClause`` too.
+    """
+
+    @staticmethod
+    def _params(*show: dict[str, Any]) -> dict[str, Any]:
+        """Wrap show clauses in a params dict with an unrelated null."""
+        return {"sections": {"show": list(show), "time": [{"rolling": None}]}}
+
+    @pytest.mark.parametrize(
+        "clause",
+        [
+            {"type": None, "behavior": {"type": "event"}},
+            {"type": None, "id": 42},
+            {"type": None, "id": 42, "overrides": {"measurement": {}}},
+            {"type": None, "behavior": None},
+            {"type": None},
+        ],
+        ids=[
+            "behavior",
+            "saved-metric",
+            "saved-metric-overrides",
+            "null-behavior",
+            "bare",
+        ],
+    )
+    def test_null_type_becomes_metric(self, clause: dict[str, Any]) -> None:
+        """A null type on any clause the server reads as a behavior becomes 'metric'."""
+        result = normalize_null_behavior_show_types(self._params(clause))
+        assert result["sections"]["show"][0] == {**clause, "type": "metric"}
+
+    def test_input_is_not_mutated(self) -> None:
+        """The returned params are a copy; the input keeps its null."""
+        params = self._params({"type": None, "behavior": {"type": "event"}})
+        result = normalize_null_behavior_show_types(params)
+        assert result is not params
+        assert params["sections"]["show"][0]["type"] is None
+
+    def test_other_nulls_are_preserved(self) -> None:
+        """Nulls elsewhere in the clause and params are kept."""
+        params = self._params(
+            {"type": None, "dataGroupId": None, "behavior": {"type": "event"}}
+        )
+        result = normalize_null_behavior_show_types(params)
+        assert result["sections"]["show"][0]["dataGroupId"] is None
+        assert result["sections"]["time"] == [{"rolling": None}]
+
+    @pytest.mark.parametrize(
+        "clause",
+        [
+            {"type": None, "formula": "A / B"},
+            {"type": "formula"},
+            {"behavior": {"type": "event"}},
+            {"id": 42},
+            {"type": "metric", "behavior": {"type": "event"}},
+            {"type": "warehouse", "id": 7},
+        ],
+        ids=[
+            "formula-null-type",
+            "formula-type",
+            "behavior-no-type",
+            "saved-metric-no-type",
+            "metric",
+            "warehouse",
+        ],
+    )
+    def test_valid_clauses_are_returned_unchanged(self, clause: dict[str, Any]) -> None:
+        """Formula clauses, absent types, and set types come back as the same object."""
+        params = self._params(clause)
+        assert normalize_null_behavior_show_types(params) is params
+
+    @pytest.mark.parametrize(
+        "formula_key",
+        [{"formula": "A / B"}, {"type": "formula"}],
+        ids=["formula-key", "formula-type"],
+    )
+    def test_null_formula_operand_type_becomes_metric(
+        self, formula_key: dict[str, Any]
+    ) -> None:
+        """A null type on a referencedMetrics operand becomes 'metric'."""
+        params = self._params(
+            {
+                "type": None,
+                **formula_key,
+                "referencedMetrics": [
+                    {"type": None, "behavior": {"type": "event"}},
+                    {"type": None, "id": 42},
+                    {"type": "metric", "id": 43},
+                ],
+            }
+        )
+        clause = normalize_null_behavior_show_types(params)["sections"]["show"][0]
+        assert clause["type"] == formula_key.get("type")
+        assert [op["type"] for op in clause["referencedMetrics"]] == [
+            "metric",
+            "metric",
+            "metric",
+        ]
+        assert params["sections"]["show"][0]["referencedMetrics"][0]["type"] is None
+
+    @pytest.mark.parametrize(
+        "operands",
+        [None, "bogus", [], [None, 3], [{"type": "metric", "id": 1}], [{"id": 1}]],
+    )
+    def test_formula_without_null_operand_types_is_unchanged(
+        self, operands: Any
+    ) -> None:
+        """A formula whose operands need no fix comes back as the same object."""
+        params = self._params(
+            {"type": None, "formula": "A", "referencedMetrics": operands}
+        )
+        assert normalize_null_behavior_show_types(params) is params
+
+    def test_only_null_behavior_clauses_in_mixed_show_are_fixed(self) -> None:
+        """Each clause is judged on its own."""
+        params = self._params(
+            {"type": None, "formula": "A / B"},
+            {"type": None, "behavior": {"type": "event"}},
+            {"type": None, "id": 42},
+        )
+        show = normalize_null_behavior_show_types(params)["sections"]["show"]
+        assert [clause["type"] for clause in show] == [None, "metric", "metric"]
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {},
+            {"sections": None},
+            {"sections": {}},
+            {"sections": {"show": None}},
+            {"sections": {"show": "bogus"}},
+            {"sections": {"show": [None, "x", 3]}},
+        ],
+    )
+    def test_malformed_or_missing_sections_pass_through(
+        self, params: dict[str, Any]
+    ) -> None:
+        """Params without a usable ``sections.show`` list come back unchanged."""
+        assert normalize_null_behavior_show_types(params) is params
+
+
+class TestNormalizeNullShowTypesInDashboardContent:
+    """normalize_null_show_types_in_dashboard_content fixes inline report params."""
+
+    _NULL_TYPE_PARAMS: dict[str, Any] = {
+        "sections": {"show": [{"type": None, "behavior": {"type": "funnel"}}]}
+    }
+
+    @staticmethod
+    def _content(params: Any) -> dict[str, Any]:
+        """Wrap bookmark params in a dashboard report content item."""
+        return {
+            "content_type": "report",
+            "content_params": {
+                "bookmark": {"name": "Funnel", "type": "funnels", "params": params}
+            },
+        }
+
+    def test_dict_params_are_fixed(self) -> None:
+        """Inline params given as a dict get 'metric'; the input is not changed."""
+        content = self._content(self._NULL_TYPE_PARAMS)
+        result = normalize_null_show_types_in_dashboard_content(content)
+        bookmark = result["content_params"]["bookmark"]
+        assert bookmark["params"]["sections"]["show"][0]["type"] == "metric"
+        assert bookmark["name"] == "Funnel"
+        assert content["content_params"]["bookmark"]["params"] is self._NULL_TYPE_PARAMS
+        assert self._NULL_TYPE_PARAMS["sections"]["show"][0]["type"] is None
+
+    def test_json_string_params_are_fixed(self) -> None:
+        """Inline params given as a JSON string come back as a fixed JSON string."""
+        content = self._content(json.dumps(self._NULL_TYPE_PARAMS))
+        result = normalize_null_show_types_in_dashboard_content(content)
+        sent = result["content_params"]["bookmark"]["params"]
+        assert isinstance(sent, str)
+        assert json.loads(sent)["sections"]["show"][0]["type"] == "metric"
+
+    def test_other_keys_are_kept(self) -> None:
+        """Keys around the bookmark, such as an update action, are kept."""
+        content = {"action": "create", **self._content(self._NULL_TYPE_PARAMS)}
+        result = normalize_null_show_types_in_dashboard_content(content)
+        assert result["action"] == "create"
+        assert result["content_type"] == "report"
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            None,
+            "bogus",
+            {},
+            {"content_type": "text", "content_params": {"markdown": "<h2>Hi</h2>"}},
+            {"content_params": None},
+            {"content_params": {"bookmark": None}},
+            {"content_params": {"bookmark": {"name": "No params"}}},
+            {"content_params": {"bookmark": {"params": "not json"}}},
+            {"content_params": {"bookmark": {"params": "[1, 2]"}}},
+            {"content_params": {"bookmark": {"params": 3}}},
+            {"content_params": {"bookmark": {"params": '{"sections": {}}'}}},
+            {"content_params": {"bookmark": {"params": {"sections": {}}}}},
+        ],
+    )
+    def test_content_without_a_fix_is_unchanged(self, content: Any) -> None:
+        """Content with no fixable inline params comes back as the same object."""
+        assert normalize_null_show_types_in_dashboard_content(content) is content

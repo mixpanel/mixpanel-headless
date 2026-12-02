@@ -5,6 +5,26 @@ loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows semver but is currently pre-1.0, so minor versions
 may include API changes.
 
+## Unreleased
+
+### Fixed
+
+- A report saved from raw params with `"type": null` on a show clause no
+  longer shows an error in the Mixpanel UI. The bookmark endpoint saved
+  that null, but the Query API refused it with a 400 ("Input should be
+  'metric'") each time the report or its dashboard card loaded. Before it
+  sends the params, the library now replaces the null with `"metric"` on
+  each clause that the Query API reads as a behavior clause: a clause with
+  no `formula` key and a type other than `"formula"`, which includes a
+  saved-metric reference, and each formula operand in
+  `referencedMetrics`. The null type of a formula clause, which the Query
+  API accepts, and every other null stay as they are. The caller's params
+  do not change. This applies to `Workspace.create_bookmark()`,
+  `update_bookmark()`, `bulk_update_bookmarks()`, `create_report_link()`,
+  and the inline reports of `create_dashboard()` and `update_dashboard()`
+  (params as a dict or as a JSON string), and to the CLI commands that
+  call them. Client-side schema validation checks the fixed params.
+
 ## 0.5.0 — 2026-11-18
 
 Minor release with one breaking removal: the credential bridge is gone.
