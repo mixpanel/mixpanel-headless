@@ -8,8 +8,15 @@ on:
   pull_request_review:
     types: [submitted]
 
+permissions: {}
+
 jobs:
-  claude:
+  # The claude job checks out the pull request head and can run its code
+  # (uv sync, uv run pytest) with this repository's secrets. The gate job lets
+  # it start only for an issue, or for a pull request whose head branch is in
+  # this repository. A pull request from a fork is skipped.
+  gate:
+    # The commenter must be an OWNER, MEMBER, or COLLABORATOR and mention @claude.
     if: |
       (github.event_name == 'issue_comment' &&
         (github.event.comment.author_association == 'OWNER' ||
@@ -25,25 +32,58 @@ jobs:
         (github.event.review.author_association == 'OWNER' ||
          github.event.review.author_association == 'MEMBER' ||
          github.event.review.author_association == 'COLLABORATOR') &&
-        contains(github.event.review.body, '@claude')) ||
-      (github.event_name == 'issues' &&
-        (github.event.issue.author_association == 'OWNER' ||
-         github.event.issue.author_association == 'MEMBER' ||
-         github.event.issue.author_association == 'COLLABORATOR') &&
-        (contains(github.event.issue.body, '@claude') ||
-         contains(github.event.issue.title, '@claude')))
+        contains(github.event.review.body, '@claude'))
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      pull-requests: write
+      pull-requests: read
+    outputs:
+      run_claude: ${{ steps.check.outputs.run_claude }}
+    steps:
+      - name: Allow only issues and pull requests whose head is in this repository
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_IS_PULL_REQUEST: ${{ github.event.issue.pull_request != null }}
+          PAYLOAD_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          set -euo pipefail
+          head_repository=""
+          is_pull_request=true
+          if [ "${EVENT_NAME}" = "issue_comment" ]; then
+            if [ "${ISSUE_IS_PULL_REQUEST}" = "true" ]; then
+              head_repository="$(gh api "repos/${REPOSITORY}/pulls/${ISSUE_NUMBER}" --jq '.head.repo.full_name // ""')"
+            else
+              is_pull_request=false
+            fi
+          else
+            head_repository="${PAYLOAD_HEAD_REPOSITORY}"
+          fi
+          if [ "${is_pull_request}" = "false" ] || [ "${head_repository}" = "${REPOSITORY}" ]; then
+            echo "run_claude=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "run_claude=false" >> "${GITHUB_OUTPUT}"
+            echo "Skipping: pull request head '${head_repository:-unknown}' is not ${REPOSITORY}."
+          fi
+
+  claude:
+    needs: gate
+    if: needs.gate.outputs.run_claude == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
       issues: read
-      id-token: write
+      id-token: write # Required for the action's OIDC token exchange
       actions: read # Required for Claude to read CI results on PRs
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -70,8 +110,11 @@ jobs:
           # prompt: 'Update the pull request description to include a summary of changes.'
 
           # Restrict Claude to only the Bash commands needed in this repository.
+          # `uv run` is limited to the project's check tools. They still run
+          # repository code, which is acceptable only because the gate job
+          # skips pull requests from forks.
           # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
           # or https://code.claude.com/docs/en/cli-reference for available options.
           claude_args: >
             --allowed-tools
-            Bash(uv sync:*),Bash(uv run:*),Bash(uv build:*)
+            Bash(uv sync:*),Bash(uv build:*),Bash(uv run pytest:*),Bash(uv run ruff:*),Bash(uv run mypy:*),Bash(uv run interrogate:*)
