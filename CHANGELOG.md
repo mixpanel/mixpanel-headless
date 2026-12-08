@@ -50,6 +50,16 @@ may include API changes.
   character), is rejected with a message that names the source and omits the
   value: `ConfigError` for the environment and `config.toml`, `OAuthError`
   for a `token_env` variable.
+- The same check runs again before each request builds its headers. A token
+  from a custom token resolver is stripped. A blank token, or a token with
+  whitespace, a control character, or a non-ASCII character, raises
+  `OAuthError` (`OAUTH_TOKEN_ERROR`) that names the account and omits the
+  token. A custom header value (`MP_CUSTOM_HEADER_VALUE`,
+  `[settings].custom_header`, `Session.headers`) is stripped too. A value
+  that is only whitespace, or that holds a control character or a non-ASCII
+  character, raises `ConfigError` that names the variable or the header and
+  omits the value. `ConfigManager.set_custom_header()` applies the check
+  before it writes the file.
 - Where the library wraps an `httpx` error (API requests, the export stream,
   pagination, the shortlink fetch, the lookup-table calls, and the `mp login`
   region probe), a request that `httpx` refuses before it sends it gives the
@@ -57,7 +67,10 @@ may include API changes.
   custom header values for whitespace or control characters)", and the
   original exception is not chained. In any other transport error text, the
   values of the request's `Authorization` and custom headers are masked as
-  `[REDACTED]`.
+  `[REDACTED]`, also in the escaped form that `repr` gives them. A value
+  shorter than 8 characters is masked only where it stands alone as a word.
+  The original exception is not chained when it, or an exception in its
+  cause chain, quotes one of these values.
 - Validation errors for accounts and for `tokens.json` no longer include the
   input value.
 
@@ -65,7 +78,9 @@ may include API changes.
 
 - `MixpanelAPIClient.register_lookup_table()` and `download_lookup_table()`
   raise `MixpanelHeadlessError` (`HTTP_ERROR`) on a transport failure, as
-  every other call does, instead of the raw `httpx` exception.
+  every other call does, instead of the raw `httpx` exception. `mp
+  lookup-tables upload` and `mp lookup-tables download` print the one-line
+  error for such a failure, not a traceback.
 
 ## 0.5.0 — 2026-11-18
 

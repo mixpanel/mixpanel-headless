@@ -4,7 +4,8 @@
 and raises ``LocalProtocolError("Illegal header value b'Bearer <token>\\n'")``,
 which echoes the credential. These tests cover the three defenses:
 
-- credentials are stripped and validated where they enter the library;
+- credentials and custom header values are stripped and validated where they
+  enter the library, and again before each request builds its headers;
 - every ``httpx`` error wrapper replaces a locally raised protocol error with a
   fixed message, and masks the values of the request headers in other errors;
 - the lookup-table calls wrap transport errors like every other call.
@@ -14,16 +15,23 @@ from __future__ import annotations
 
 import base64
 import json
+import runpy
 import traceback
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import h11
 import httpx
 import pytest
+import typer
 from pydantic import SecretStr, ValidationError
+from typer.testing import CliRunner
 
+from mixpanel_headless import accounts as accounts_ns
+from mixpanel_headless._internal import api_client as api_client_mod
 from mixpanel_headless._internal.api_client import MixpanelAPIClient
+from mixpanel_headless._internal.auth import region_probe as rp_mod
 from mixpanel_headless._internal.auth.account import (
     OAuthBrowserAccount,
     OAuthTokenAccount,
@@ -45,6 +53,8 @@ from mixpanel_headless._internal.redaction import (
     REDACTED,
     safe_transport_error,
 )
+from mixpanel_headless.cli.main import app
+from mixpanel_headless.cli.utils import ExitCode, handle_errors
 from mixpanel_headless.exceptions import (
     ConfigError,
     MixpanelHeadlessError,
@@ -56,6 +66,14 @@ from tests.conftest import make_session
 SECRET = "s3cr3t-token-value"
 PADDED_BEARER = f"{SECRET}\n"
 CUSTOM_HEADER_NAME = "X-Internal-Key"
+AUTH_MANAGER_SCRIPT = (
+    Path(__file__).resolve().parents[2]
+    / "mixpanel-plugin"
+    / "skills"
+    / "auth"
+    / "scripts"
+    / "auth_manager.py"
+)
 
 
 # ---- helpers ---------------------------------------------------------
@@ -95,31 +113,57 @@ class _H11HeaderTransport(httpx.BaseTransport):
         return httpx.Response(200, json={"results": []})
 
 
-class _PaddedTokenResolver:
-    """Token resolver that returns a bearer with a trailing newline."""
+class _FixedTokenResolver:
+    """Token resolver that returns one fixed bearer for every account."""
+
+    def __init__(self, token: str) -> None:
+        """Store the bearer.
+
+        Args:
+            token: The bearer to return.
+        """
+        self._token = token
 
     def get_browser_token(self, name: str, region: Region) -> str:
-        """Return the padded bearer.
+        """Return the fixed bearer.
 
         Args:
             name: Account name (unused).
             region: Region (unused).
 
         Returns:
-            The secret followed by a newline.
+            The bearer given at construction.
         """
-        return PADDED_BEARER
+        return self._token
 
     def get_static_token(self, account: OAuthTokenAccount) -> str:
-        """Return the padded bearer.
+        """Return the fixed bearer.
 
         Args:
             account: The account (unused).
 
         Returns:
-            The secret followed by a newline.
+            The bearer given at construction.
         """
-        return PADDED_BEARER
+        return self._token
+
+
+class _UncheckedBearerClient(MixpanelAPIClient):
+    """Client that sends the padded bearer without the check on the token.
+
+    The library strips and checks a token before it builds the header, so a
+    padded value cannot reach the wire through a supported path. This class
+    stands for a code path that misses the check. The error wrappers must
+    hide the credential there too.
+    """
+
+    def _get_auth_header(self) -> str:
+        """Return the padded ``Bearer`` value as it is.
+
+        Returns:
+            ``Bearer``, the secret, and a newline.
+        """
+        return f"Bearer {PADDED_BEARER}"
 
 
 def _padded_bearer_client(
@@ -127,25 +171,73 @@ def _padded_bearer_client(
 ) -> MixpanelAPIClient:
     """Build a client whose Authorization header holds ``SECRET`` plus a newline.
 
-    The credential models strip tokens, so the padded value comes from an
-    injected token resolver, the one way it can still reach the wire.
-
     Args:
         transport: Transport to use; defaults to the ``h11`` header check.
 
     Returns:
-        A client with retries disabled.
+        A client with retries disabled that skips the check on the token.
     """
     session = Session(
         account=OAuthBrowserAccount(name="padded", region="us"),
         project=Project(id="12345"),
     )
-    return MixpanelAPIClient(
+    return _UncheckedBearerClient(
         session=session,
         max_retries=0,
-        token_resolver=_PaddedTokenResolver(),
+        token_resolver=_FixedTokenResolver(PADDED_BEARER),
         _transport=transport or _H11HeaderTransport(),
     )
+
+
+def _h11_client_factory(region: Region) -> httpx.Client:
+    """Build a probe client over the ``h11`` header check.
+
+    Args:
+        region: The probed region (unused).
+
+    Returns:
+        A client bound to a placeholder host.
+    """
+    return httpx.Client(
+        base_url="https://test.invalid", transport=_H11HeaderTransport()
+    )
+
+
+def _capturing_transport(seen: list[httpx.Headers]) -> httpx.MockTransport:
+    """Build a transport that records the headers of each request.
+
+    Args:
+        seen: List that receives the headers of every request.
+
+    Returns:
+        A mock transport that answers ``200`` with an empty result.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Record the headers and answer.
+
+        Args:
+            request: The outgoing request.
+
+        Returns:
+            An empty ``200`` response.
+        """
+        seen.append(request.headers)
+        return httpx.Response(200, json={"results": []})
+
+    return httpx.MockTransport(handler)
+
+
+def _printed(text: str) -> str:
+    """Remove all whitespace, so that a line wrap cannot hide the secret.
+
+    Args:
+        text: Captured console output.
+
+    Returns:
+        ``text`` without whitespace.
+    """
+    return "".join(text.split())
 
 
 def _assert_no_secret(error: BaseException) -> None:
@@ -217,12 +309,42 @@ class TestSafeTransportError:
         assert safe.text == str(error)
         assert safe.cause is error
 
-    def test_short_header_value_is_not_masked(self) -> None:
-        """A short value stays: a mask for it would rewrite unrelated text."""
+    @pytest.mark.parametrize(
+        "headers",
+        [{"Authorization": "Bearer abc123"}, {CUSTOM_HEADER_NAME: "abc123"}],
+        ids=["authorization", "custom-header"],
+    )
+    def test_short_header_value_is_masked_where_it_stands_alone(
+        self, headers: dict[str, str]
+    ) -> None:
+        """A value shorter than eight characters is masked as a whole word."""
+        error = httpx.ConnectError("proxy rejected abc123")
+        safe = safe_transport_error(error, headers)
+        assert safe.text == f"proxy rejected {REDACTED}"
+        assert safe.cause is None
+
+    def test_short_header_value_inside_a_longer_word_is_not_masked(self) -> None:
+        """A short value does not rewrite the longer words that contain it."""
         error = httpx.ConnectError("[Errno 61] Connection refused")
-        safe = safe_transport_error(error, {"X-Flag": "1", "X-Mode": "refused"})
+        safe = safe_transport_error(error, {"X-Flag": "1", "X-Mode": "fused"})
         assert safe.text == "[Errno 61] Connection refused"
         assert safe.cause is error
+
+    @pytest.mark.parametrize(
+        "value",
+        [r"key\secret-value", 'it\'s-"quoted"-value', "k\\9"],
+        ids=["backslash", "both-quotes", "short-backslash"],
+    )
+    @pytest.mark.parametrize("as_bytes", [False, True], ids=["str-repr", "bytes-repr"])
+    def test_escaped_header_value_is_masked(self, value: str, as_bytes: bool) -> None:
+        """The form that ``repr`` gives a value is masked like the value itself."""
+        shown = repr(value.encode()) if as_bytes else repr(value)
+        escaped = shown[2:-1] if as_bytes else shown[1:-1]
+        error = httpx.ConnectError(f"proxy rejected {shown}")
+        safe = safe_transport_error(error, {CUSTOM_HEADER_NAME: value})
+        assert REDACTED in safe.text
+        assert escaped not in safe.text
+        assert safe.cause is None
 
     def test_auth_scheme_values_are_masked_without_headers(self) -> None:
         """``Bearer`` and ``Basic`` values are masked when no headers are given."""
@@ -245,6 +367,54 @@ class TestSafeTransportError:
         safe = safe_transport_error(error, {"Authorization": f"Bearer {SECRET}"})
         assert safe.text == "illegal header line: b'X-Broken'"
         assert safe.cause is error
+
+    @pytest.mark.parametrize("link", ["cause", "context"])
+    def test_nested_local_protocol_error_drops_the_cause(self, link: str) -> None:
+        """An error chained from a header error is not chained in its turn."""
+        inner = httpx.LocalProtocolError(f"Illegal header value b'Bearer {SECRET}\\n'")
+        outer = httpx.ConnectError("connection failed")
+        if link == "cause":
+            outer.__cause__ = inner
+        else:
+            outer.__context__ = inner
+        safe = safe_transport_error(outer, {"Authorization": f"Bearer {SECRET}"})
+        assert safe.text == "connection failed"
+        assert safe.cause is None
+
+    def test_nested_h11_error_drops_the_cause_without_headers(self) -> None:
+        """A header error of ``h11`` deeper in the chain is found by its class."""
+        deepest = h11.LocalProtocolError(f"Illegal header value b'{SECRET}'")
+        middle = OSError("write failed")
+        middle.__cause__ = deepest
+        outer = httpx.WriteError("connection failed")
+        outer.__cause__ = middle
+        safe = safe_transport_error(outer)
+        assert safe.text == "connection failed"
+        assert safe.cause is None
+
+    def test_nested_error_that_quotes_a_header_value_drops_the_cause(self) -> None:
+        """Any chained exception whose text holds a header value is unsafe."""
+        outer = httpx.ConnectError("connection failed")
+        outer.__context__ = RuntimeError(f"proxy said: bad key {SECRET}")
+        safe = safe_transport_error(outer, {CUSTOM_HEADER_NAME: SECRET})
+        assert safe.text == "connection failed"
+        assert safe.cause is None
+
+    def test_nested_plain_errors_keep_the_cause(self) -> None:
+        """A chain without credential material stays chained."""
+        outer = httpx.ConnectError("connection failed")
+        outer.__cause__ = OSError("[Errno 61] Connection refused")
+        safe = safe_transport_error(outer, {"Authorization": f"Bearer {SECRET}"})
+        assert safe.cause is outer
+
+    def test_cyclic_chain_ends(self) -> None:
+        """A chain that loops back on itself is walked once."""
+        outer = httpx.ConnectError("connection failed")
+        inner = OSError("write failed")
+        outer.__cause__ = inner
+        inner.__context__ = outer
+        safe = safe_transport_error(outer, {"Authorization": f"Bearer {SECRET}"})
+        assert safe.cause is outer
 
 
 # ---- wrapped sites -------------------------------------------------------
@@ -465,12 +635,12 @@ class TestHeaderErrorsAtEverySite:
         assert basic not in json.dumps(exc_info.value.details, default=str)
         assert exc_info.value.__cause__ is None
 
-    def test_padded_custom_header_gets_the_fixed_message(
+    def test_illegal_custom_header_name_gets_the_fixed_message(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """A custom header value with a trailing newline is not echoed."""
-        monkeypatch.setenv("MP_CUSTOM_HEADER_NAME", CUSTOM_HEADER_NAME)
-        monkeypatch.setenv("MP_CUSTOM_HEADER_VALUE", PADDED_BEARER)
+        """A header name that ``h11`` refuses gives the fixed message."""
+        monkeypatch.setenv("MP_CUSTOM_HEADER_NAME", "X Bad Name")
+        monkeypatch.setenv("MP_CUSTOM_HEADER_VALUE", SECRET)
         client = MixpanelAPIClient(
             session=make_session(), max_retries=0, _transport=_H11HeaderTransport()
         )
@@ -791,3 +961,461 @@ class TestCredentialIngestion:
             ConfigManager(config_path=config_path).get_account("ci")
 
         _assert_no_secret(exc_info.value)
+
+
+# ---- checks before the header is built -----------------------------------
+
+_BAD_TOKENS = [
+    pytest.param(f"{SECRET}\x00tail", id="nul"),
+    pytest.param(f"{SECRET}\ntail", id="newline"),
+    pytest.param(f"{SECRET} tail", id="space"),
+    pytest.param(f"{SECRET}é", id="non-ascii"),
+]
+
+_BAD_HEADER_VALUES = [
+    pytest.param(f"{SECRET}\x1btail", id="escape"),
+    pytest.param(f"{SECRET}\ntail", id="newline"),
+    pytest.param(f"{SECRET}\ttail", id="tab"),
+    pytest.param(f"{SECRET}é", id="non-ascii"),
+]
+
+
+def _resolver_client(
+    token: str, transport: httpx.BaseTransport, *, static: bool = False
+) -> MixpanelAPIClient:
+    """Build an OAuth client whose token resolver returns ``token``.
+
+    Args:
+        token: The bearer that the resolver returns.
+        transport: Transport to use.
+        static: ``True`` for a static-token account, ``False`` for a browser
+            account.
+
+    Returns:
+        A client with retries disabled.
+    """
+    account: OAuthBrowserAccount | OAuthTokenAccount
+    if static:
+        account = OAuthTokenAccount(
+            name="resolved", region="us", token=SecretStr("placeholder")
+        )
+    else:
+        account = OAuthBrowserAccount(name="resolved", region="us")
+    return MixpanelAPIClient(
+        session=Session(account=account, project=Project(id="12345")),
+        max_retries=0,
+        token_resolver=_FixedTokenResolver(token),
+        _transport=transport,
+    )
+
+
+class TestBearerIsCheckedBeforeTheHeaderIsBuilt:
+    """A token from the token resolver is stripped and checked for each request."""
+
+    @pytest.mark.parametrize("static", [False, True], ids=["browser", "static"])
+    def test_padded_token_is_stripped(self, static: bool) -> None:
+        """A token with a trailing newline goes on the wire without it."""
+        seen: list[httpx.Headers] = []
+        client = _resolver_client(
+            PADDED_BEARER, _capturing_transport(seen), static=static
+        )
+        with client:
+            client.app_request("GET", "/projects/12345/dashboards")
+
+        assert [headers["authorization"] for headers in seen] == [f"Bearer {SECRET}"]
+
+    @pytest.mark.parametrize("token", _BAD_TOKENS)
+    @pytest.mark.parametrize(
+        "call",
+        [call for _, call, _ in _WRAPPED_SITES],
+        ids=[name for name, _, _ in _WRAPPED_SITES],
+    )
+    def test_bad_token_raises_oauth_error_without_the_value(
+        self, call: Callable[[MixpanelAPIClient], object], token: str
+    ) -> None:
+        """An unusable token stops the call with an error that names the account."""
+        seen: list[httpx.Headers] = []
+        with (
+            _resolver_client(token, _capturing_transport(seen)) as client,
+            pytest.raises(OAuthError) as exc_info,
+        ):
+            call(client)
+
+        assert exc_info.value.code == "OAUTH_TOKEN_ERROR"
+        assert "'resolved'" in exc_info.value.message
+        assert "tail" not in exc_info.value.message
+        assert seen == []
+        _assert_no_secret(exc_info.value)
+
+    @pytest.mark.parametrize("token", ["", " \n"], ids=["empty", "whitespace"])
+    def test_blank_token_raises_oauth_error(self, token: str) -> None:
+        """A blank token stops the call before an empty ``Bearer`` header goes out."""
+        seen: list[httpx.Headers] = []
+        with (
+            _resolver_client(token, _capturing_transport(seen)) as client,
+            pytest.raises(OAuthError) as exc_info,
+        ):
+            client.get_events()
+
+        assert exc_info.value.code == "OAUTH_TOKEN_ERROR"
+        assert "'resolved'" in exc_info.value.message
+        assert seen == []
+
+    def test_account_auth_header_strips_the_token(self) -> None:
+        """``auth_header`` on the OAuth account models strips the token."""
+        resolver = _FixedTokenResolver(PADDED_BEARER)
+        browser = OAuthBrowserAccount(name="resolved", region="us")
+        static = OAuthTokenAccount(
+            name="resolved", region="us", token=SecretStr("placeholder")
+        )
+
+        assert browser.auth_header(token_resolver=resolver) == f"Bearer {SECRET}"
+        assert static.auth_header(token_resolver=resolver) == f"Bearer {SECRET}"
+
+    @pytest.mark.parametrize("token", _BAD_TOKENS)
+    def test_account_auth_header_rejects_a_bad_token(self, token: str) -> None:
+        """``auth_header`` on the OAuth account models applies the same check."""
+        resolver = _FixedTokenResolver(token)
+        accounts: list[OAuthBrowserAccount | OAuthTokenAccount] = [
+            OAuthBrowserAccount(name="resolved", region="us"),
+            OAuthTokenAccount(
+                name="resolved", region="us", token=SecretStr("placeholder")
+            ),
+        ]
+        for account in accounts:
+            with pytest.raises(OAuthError) as exc_info:
+                account.auth_header(token_resolver=resolver)
+
+            assert "'resolved'" in exc_info.value.message
+            _assert_no_secret(exc_info.value)
+
+
+class TestCustomHeaderValueIsChecked:
+    """A custom header value is stripped and checked on entry and per request."""
+
+    def test_padded_env_value_is_stripped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``MP_CUSTOM_HEADER_VALUE`` with a trailing newline is sent without it."""
+        monkeypatch.setenv("MP_CUSTOM_HEADER_NAME", CUSTOM_HEADER_NAME)
+        monkeypatch.setenv("MP_CUSTOM_HEADER_VALUE", PADDED_BEARER)
+        seen: list[httpx.Headers] = []
+        client = MixpanelAPIClient(
+            session=make_session(),
+            max_retries=0,
+            _transport=_capturing_transport(seen),
+        )
+        with client:
+            client.app_request("GET", "/projects/12345/dashboards")
+
+        assert [headers[CUSTOM_HEADER_NAME] for headers in seen] == [SECRET]
+
+    def test_env_value_with_a_space_between_words_is_kept(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A space between words is legal in a header value and stays."""
+        monkeypatch.setenv("MP_CUSTOM_HEADER_NAME", CUSTOM_HEADER_NAME)
+        monkeypatch.setenv("MP_CUSTOM_HEADER_VALUE", "tool/1.0 (internal build)")
+        seen: list[httpx.Headers] = []
+        client = MixpanelAPIClient(
+            session=make_session(),
+            max_retries=0,
+            _transport=_capturing_transport(seen),
+        )
+        with client:
+            client.app_request("GET", "/projects/12345/dashboards")
+
+        assert seen[0][CUSTOM_HEADER_NAME] == "tool/1.0 (internal build)"
+
+    @pytest.mark.parametrize("value", _BAD_HEADER_VALUES)
+    def test_bad_env_value_raises_config_error_without_the_value(
+        self, monkeypatch: pytest.MonkeyPatch, value: str
+    ) -> None:
+        """A bad ``MP_CUSTOM_HEADER_VALUE`` stops the call and names the variable."""
+        monkeypatch.setenv("MP_CUSTOM_HEADER_NAME", CUSTOM_HEADER_NAME)
+        monkeypatch.setenv("MP_CUSTOM_HEADER_VALUE", value)
+        seen: list[httpx.Headers] = []
+        client = MixpanelAPIClient(
+            session=make_session(),
+            max_retries=0,
+            _transport=_capturing_transport(seen),
+        )
+        with client, pytest.raises(ConfigError) as exc_info:
+            client.get_events()
+
+        assert "MP_CUSTOM_HEADER_VALUE" in exc_info.value.message
+        assert "tail" not in exc_info.value.message
+        assert seen == []
+        _assert_no_secret(exc_info.value)
+
+    def test_padded_session_header_is_stripped(self) -> None:
+        """A padded value in ``Session.headers`` is sent without the padding."""
+        session = make_session().replace(headers={CUSTOM_HEADER_NAME: PADDED_BEARER})
+        seen: list[httpx.Headers] = []
+        client = MixpanelAPIClient(
+            session=session, max_retries=0, _transport=_capturing_transport(seen)
+        )
+        with client:
+            client.app_request("GET", "/projects/12345/dashboards")
+
+        assert [headers[CUSTOM_HEADER_NAME] for headers in seen] == [SECRET]
+
+    @pytest.mark.parametrize(
+        "value", [*_BAD_HEADER_VALUES, pytest.param(f"{SECRET}\x00tail", id="nul")]
+    )
+    def test_bad_session_header_raises_config_error_without_the_value(
+        self, value: str
+    ) -> None:
+        """A bad value in ``Session.headers`` stops the call and names the header."""
+        session = make_session().replace(headers={CUSTOM_HEADER_NAME: value})
+        seen: list[httpx.Headers] = []
+        client = MixpanelAPIClient(
+            session=session, max_retries=0, _transport=_capturing_transport(seen)
+        )
+        with client, pytest.raises(ConfigError) as exc_info:
+            client.get_events()
+
+        assert CUSTOM_HEADER_NAME in exc_info.value.message
+        assert "tail" not in exc_info.value.message
+        assert seen == []
+        _assert_no_secret(exc_info.value)
+
+    def test_config_value_is_stripped(self, tmp_path: Path) -> None:
+        """A padded ``[settings].custom_header`` value loads without the padding."""
+        config_path = tmp_path / "config.toml"
+        config_path.write_text(
+            "[settings]\n"
+            f'custom_header = {{ name = "{CUSTOM_HEADER_NAME}", '
+            f'value = "{SECRET}\\n" }}\n',
+            encoding="utf-8",
+        )
+        config_path.chmod(0o600)
+        header = ConfigManager(config_path=config_path).get_custom_header()
+
+        assert header == (CUSTOM_HEADER_NAME, SECRET)
+
+    def test_bad_config_value_raises_config_error_without_the_value(
+        self, tmp_path: Path
+    ) -> None:
+        """A bad ``[settings].custom_header`` value raises and names the setting."""
+        config_path = tmp_path / "config.toml"
+        config_path.write_text(
+            "[settings]\n"
+            f'custom_header = {{ name = "{CUSTOM_HEADER_NAME}", '
+            f'value = "{SECRET}\\u0000tail" }}\n',
+            encoding="utf-8",
+        )
+        config_path.chmod(0o600)
+        with pytest.raises(ConfigError) as exc_info:
+            ConfigManager(config_path=config_path).get_custom_header()
+
+        assert "custom_header" in exc_info.value.message
+        assert "tail" not in exc_info.value.message
+        _assert_no_secret(exc_info.value)
+
+    def test_set_custom_header_writes_the_stripped_value(self, tmp_path: Path) -> None:
+        """``set_custom_header`` strips the value before it writes the file."""
+        config_path = tmp_path / "config.toml"
+        ConfigManager(config_path=config_path).set_custom_header(
+            name=CUSTOM_HEADER_NAME, value=PADDED_BEARER
+        )
+
+        assert f'value = "{SECRET}"' in config_path.read_text(encoding="utf-8")
+
+    def test_set_custom_header_rejects_a_bad_value_without_the_value(
+        self, tmp_path: Path
+    ) -> None:
+        """``set_custom_header`` refuses a bad value and writes nothing."""
+        config_path = tmp_path / "config.toml"
+        with pytest.raises(ConfigError) as exc_info:
+            ConfigManager(config_path=config_path).set_custom_header(
+                name=CUSTOM_HEADER_NAME, value=f"{SECRET}\x00tail"
+            )
+
+        assert CUSTOM_HEADER_NAME in exc_info.value.message
+        _assert_no_secret(exc_info.value)
+        assert not config_path.exists()
+
+
+# ---- what a user or a tool reads -------------------------------------------
+
+
+@pytest.fixture
+def isolated_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point ``HOME`` and ``MP_CONFIG_PATH`` at a temporary directory."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("MP_CONFIG_PATH", str(tmp_path / ".mp" / "config.toml"))
+
+
+def _use_padded_client_for_every_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the library build the padded-bearer client for every session.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+
+    def factory(session: Session, **kwargs: object) -> MixpanelAPIClient:
+        """Build the padded-bearer client in place of the requested client.
+
+        Args:
+            session: The requested session (unused).
+            **kwargs: The other constructor arguments (unused).
+
+        Returns:
+            A client whose Authorization header fails the ``h11`` check.
+        """
+        return _padded_bearer_client()
+
+    monkeypatch.setattr(api_client_mod, "MixpanelAPIClient", factory)
+
+
+def _load_auth_manager() -> dict[str, Any]:
+    """Run the plugin's ``auth_manager.py`` script and return its globals.
+
+    ``runpy`` compiles the source in memory, so no bytecode file appears in
+    the plugin tree, which ships as it is.
+
+    Returns:
+        The module globals of the script. Its ``main()`` does not run.
+    """
+    return runpy.run_path(str(AUTH_MANAGER_SCRIPT), run_name="plugin_auth_manager")
+
+
+class TestSurfacedOutputs:
+    """No output that a user or a tool reads holds the bearer of the request."""
+
+    @pytest.mark.parametrize(
+        "call",
+        [call for _, call, _ in _WRAPPED_SITES],
+        ids=[name for name, _, _ in _WRAPPED_SITES],
+    )
+    def test_cli_error_output_has_no_secret(
+        self,
+        call: Callable[[MixpanelAPIClient], object],
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """The CLI error handler prints the error without the bearer and exits."""
+
+        @handle_errors
+        def command() -> None:
+            """Run the call under the CLI error handler."""
+            with _padded_bearer_client() as client:
+                call(client)
+
+        with pytest.raises(typer.Exit) as exc_info:
+            command()
+
+        captured = capsys.readouterr()
+        assert exc_info.value.exit_code == ExitCode.GENERAL_ERROR
+        assert "Error:" in captured.err
+        assert "Traceback" not in captured.err
+        assert SECRET not in _printed(captured.out + captured.err)
+
+    def test_account_test_result_has_no_secret(
+        self, isolated_config: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``accounts.test()`` reports a header error without the bearer."""
+        accounts_ns.add(
+            "team",
+            type="service_account",
+            region="us",
+            default_project="12345",
+            username="u",
+            secret=SecretStr("s"),
+        )
+        _use_padded_client_for_every_session(monkeypatch)
+
+        result = accounts_ns.test("team")
+
+        assert result.ok is False
+        assert result.error_code == "HTTP_ERROR"
+        assert result.error is not None
+        assert LOCAL_PROTOCOL_ERROR_MESSAGE in result.error
+        assert SECRET not in result.model_dump_json()
+
+    def test_mp_account_test_output_has_no_secret(
+        self, isolated_config: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``mp account test`` prints the failed result without the bearer."""
+        accounts_ns.add(
+            "team",
+            type="service_account",
+            region="us",
+            default_project="12345",
+            username="u",
+            secret=SecretStr("s"),
+        )
+        _use_padded_client_for_every_session(monkeypatch)
+
+        result = CliRunner().invoke(app, ["account", "test", "team"])
+
+        assert result.exit_code == 0, result.output
+        assert "HTTP_ERROR" in result.output
+        assert SECRET not in _printed(result.output)
+
+    def test_mp_login_probe_output_has_no_secret(
+        self, isolated_config: None, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``mp login`` prints the failed probe attempts without the bearer."""
+        monkeypatch.setenv("MP_OAUTH_TOKEN", SECRET)
+        real_probe = rp_mod.probe_region
+
+        def probe_over_h11(
+            client_factory: object, headers: dict[str, str], **kwargs: Any
+        ) -> rp_mod.RegionProbeResult:
+            """Run the real probe with a padded header over the ``h11`` check.
+
+            Args:
+                client_factory: The requested client factory (unused).
+                headers: The requested headers (unused).
+                **kwargs: The other probe arguments.
+
+            Returns:
+                The probe result (the probe raises before it returns).
+            """
+            padded = {"Authorization": f"Bearer {PADDED_BEARER}"}
+            return real_probe(_h11_client_factory, padded, **kwargs)
+
+        monkeypatch.setattr(rp_mod, "probe_region", probe_over_h11)
+
+        result = CliRunner().invoke(app, ["login"])
+
+        assert result.exit_code == ExitCode.AUTH_ERROR, result.output
+        assert "Probe results:" in result.output
+        assert SECRET not in _printed(result.output)
+
+    @pytest.mark.parametrize("verbose", [False, True], ids=["default", "verbose"])
+    def test_plugin_error_envelope_has_no_secret(
+        self, verbose: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The plugin's error envelope for a header error holds no bearer."""
+        if verbose:
+            monkeypatch.setenv("MP_VERBOSE", "1")
+        else:
+            monkeypatch.delenv("MP_VERBOSE", raising=False)
+        auth_manager = _load_auth_manager()
+        with (
+            _padded_bearer_client() as client,
+            pytest.raises(MixpanelHeadlessError) as exc_info,
+        ):
+            client.me()
+
+        envelope = auth_manager["_err"](exc_info.value)
+
+        assert envelope["error"]["code"] == "HTTP_ERROR"
+        assert "cause" not in envelope["error"]
+        assert SECRET not in json.dumps(envelope, default=str)
+
+    def test_plugin_error_envelope_for_a_quoting_error_has_no_secret(self) -> None:
+        """The envelope has no ``cause`` when the transport error quotes the bearer."""
+        auth_manager = _load_auth_manager()
+        with (
+            _padded_bearer_client(_connect_error_quoting(SECRET)) as client,
+            pytest.raises(MixpanelHeadlessError) as exc_info,
+        ):
+            client.me()
+
+        envelope = auth_manager["_err"](exc_info.value)
+
+        assert "cause" not in envelope["error"]
+        assert SECRET not in json.dumps(envelope, default=str)

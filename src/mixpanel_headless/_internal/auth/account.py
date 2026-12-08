@@ -27,7 +27,10 @@ from pydantic import (
 )
 from typing_extensions import Self
 
-from mixpanel_headless._internal.auth.credential_text import normalize_credential
+from mixpanel_headless._internal.auth.credential_text import (
+    bearer_header_value,
+    normalize_credential,
+)
 
 Region = Literal["us", "eu", "in"]
 """Supported Mixpanel data residency regions."""
@@ -234,9 +237,14 @@ class OAuthBrowserAccount(_AccountBase):
 
         Returns:
             The ``Bearer <token>`` header value.
+
+        Raises:
+            OAuthError: The resolver has no token, or the token is blank or
+                holds a character that is not legal in the header
+                (``OAUTH_TOKEN_ERROR``). The message never contains the token.
         """
         token = token_resolver.get_browser_token(self.name, self.region)
-        return f"Bearer {token}"
+        return bearer_header_value(token, account_name=self.name)
 
     def is_long_lived(self) -> bool:
         """Return whether this account survives across restarts without refresh.
@@ -323,9 +331,14 @@ class OAuthTokenAccount(_AccountBase):
 
         Returns:
             The ``Bearer <token>`` header value.
+
+        Raises:
+            OAuthError: The resolver has no token, or the token is blank or
+                holds a character that is not legal in the header
+                (``OAUTH_TOKEN_ERROR``). The message never contains the token.
         """
         token = token_resolver.get_static_token(self)
-        return f"Bearer {token}"
+        return bearer_header_value(token, account_name=self.name)
 
     def is_long_lived(self) -> bool:
         """Return whether this account survives across restarts without refresh.

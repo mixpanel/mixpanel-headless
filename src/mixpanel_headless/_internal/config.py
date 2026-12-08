@@ -40,6 +40,9 @@ from mixpanel_headless._internal.auth.account import (
     Region,
     ServiceAccount,
 )
+from mixpanel_headless._internal.auth.credential_text import (
+    normalize_header_value_or_config_error,
+)
 from mixpanel_headless._internal.auth.session import ActiveSession
 from mixpanel_headless._internal.io_utils import (
     atomic_write_bytes,
@@ -1005,11 +1008,15 @@ class ConfigManager:
     def get_custom_header(self) -> tuple[str, str] | None:
         """Return ``(name, value)`` for ``[settings].custom_header`` if present.
 
+        The value is returned without surrounding whitespace.
+
         Returns:
             Tuple ``(name, value)`` or ``None``.
 
         Raises:
-            ConfigError: If the block is malformed (missing keys, wrong types).
+            ConfigError: If the block is malformed (missing keys, wrong types),
+                or the value is only whitespace or holds a control character
+                or a non-ASCII character. The message never contains the value.
         """
         raw = self._read_raw()
         settings = raw.get("settings", {}) or {}
@@ -1026,15 +1033,28 @@ class ConfigManager:
             raise ConfigError(
                 "[settings].custom_header requires `name` and `value` strings."
             )
+        value = normalize_header_value_or_config_error(
+            value, label="The [settings].custom_header value"
+        )
         return (name, value)
 
     def set_custom_header(self, *, name: str, value: str) -> None:
         """Write the custom HTTP header to ``[settings].custom_header``.
 
+        The value is written without surrounding whitespace.
+
         Args:
             name: Header name (e.g., ``X-Mixpanel-Cluster``).
             value: Header value.
+
+        Raises:
+            ConfigError: The value is only whitespace, or it holds a control
+                character or a non-ASCII character. Nothing is written, and
+                the message never contains the value.
         """
+        value = normalize_header_value_or_config_error(
+            value, label=f"The value of custom header {name!r}"
+        )
         with self._mutate() as raw:
             settings = raw.setdefault("settings", {})
             settings["custom_header"] = {"name": name, "value": value}

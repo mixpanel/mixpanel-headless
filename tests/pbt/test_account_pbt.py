@@ -125,7 +125,9 @@ def test_token_with_embedded_bad_character_rejected_without_value(
     name: str, region: Region, head: str, tail: str, bad: str
 ) -> None:
     """A token with an interior bad character fails and the error omits it."""
-    token = f"{head}{bad}{tail}"
+    # The prefix keeps a short token such as "a c" from matching the fixed
+    # error text by accident ("a control character").
+    token = f"credential-under-test:{head}{bad}{tail}"
     with pytest.raises(ValidationError) as exc_info:
         OAuthTokenAccount(name=name, region=region, token=SecretStr(token))
     assert token not in str(exc_info.value)

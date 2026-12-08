@@ -36,6 +36,10 @@ from mixpanel_headless._internal.auth.account import (
     ServiceAccount,
     TokenResolver,
 )
+from mixpanel_headless._internal.auth.credential_text import (
+    bearer_header_value,
+    normalize_header_value_or_config_error,
+)
 from mixpanel_headless._internal.auth.session import (
     Project,
     Session,
@@ -1038,12 +1042,18 @@ class MixpanelAPIClient:
         up without rebuilding the API client. Service accounts return the
         cached ``Basic ...`` header since Basic Auth has no freshness concern.
 
+        A resolved bearer is stripped and checked again here, so a token
+        that holds whitespace or a control character never reaches the HTTP
+        stack, which would quote it in its error.
+
         Returns:
             Authorization header value appropriate for the auth method.
 
         Raises:
             OAuthError: An OAuth account's token cannot be re-resolved
-                (e.g. on-disk tokens deleted or refresh failed).
+                (e.g. on-disk tokens deleted or refresh failed), or the
+                token is blank or holds a character that is not legal in
+                the header. The message never contains the token.
         """
         account = self._session.account
         if isinstance(account, ServiceAccount):
@@ -1051,10 +1061,10 @@ class MixpanelAPIClient:
             return self._cached_basic_header
         if isinstance(account, OAuthBrowserAccount):
             token = self._token_resolver.get_browser_token(account.name, account.region)
-            return f"Bearer {token}"
+            return bearer_header_value(token, account_name=account.name)
         if isinstance(account, OAuthTokenAccount):
             token = self._token_resolver.get_static_token(account)
-            return f"Bearer {token}"
+            return bearer_header_value(token, account_name=account.name)
         raise TypeError(  # pragma: no cover — Literal exhaustiveness
             f"Unknown Account variant: {type(account).__name__}"
         )
@@ -1156,19 +1166,34 @@ class MixpanelAPIClient:
         4. ``extra`` — typically ``{"Authorization": auth_header}`` plus any
            per-call ``Accept-Encoding`` etc. supplied by the caller.
 
+        The custom header values of layers 2 and 3 are stripped and checked
+        here for every request. A value with a control character would make
+        the HTTP stack refuse the request with an error that quotes it.
+
         Args:
             extra: Per-call headers (e.g., Authorization). May be empty.
 
         Returns:
             New dict with all layers merged in precedence order.
+
+        Raises:
+            ConfigError: A custom header value is only whitespace, or it
+                holds a control character or a non-ASCII character. The
+                message names the variable or the header and never
+                contains the value.
         """
         headers: dict[str, str] = {"User-Agent": get_user_agent()}
         custom_name = os.environ.get("MP_CUSTOM_HEADER_NAME")
         custom_value = os.environ.get("MP_CUSTOM_HEADER_VALUE")
         if custom_name and custom_value:
-            headers[custom_name] = custom_value
+            headers[custom_name] = normalize_header_value_or_config_error(
+                custom_value, label="MP_CUSTOM_HEADER_VALUE"
+            )
         if self._session is not None:
-            headers.update(self._session.headers)
+            for name, value in self._session.headers.items():
+                headers[name] = normalize_header_value_or_config_error(
+                    value, label=f"The value of custom header {name!r}"
+                )
         headers.update(extra)
         return headers
 
