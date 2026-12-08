@@ -11,10 +11,13 @@ on:
 permissions: {}
 
 jobs:
-  # The claude job checks out the pull request head and can run its code
-  # (uv sync, uv run pytest) with this repository's secrets. The gate job lets
-  # it start only for an issue, or for a pull request whose head branch is in
-  # this repository. A pull request from a fork is skipped.
+  # The claude job holds this repository's secrets and gets a token that can
+  # push. The gate job lets it start only when each person who supplies its
+  # input is an OWNER, MEMBER, or COLLABORATOR:
+  #   - the person who wrote the comment or review that mentions @claude;
+  #   - the author of the issue or pull request.
+  # For a pull request, the head branch must also be in this repository. A
+  # pull request from a fork is skipped.
   gate:
     # The commenter must be an OWNER, MEMBER, or COLLABORATOR and mention @claude.
     if: |
@@ -39,7 +42,7 @@ jobs:
     outputs:
       run_claude: ${{ steps.check.outputs.run_claude }}
     steps:
-      - name: Allow only issues and pull requests whose head is in this repository
+      - name: Allow only trusted authors and head branches in this repository
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -48,8 +51,17 @@ jobs:
           ISSUE_NUMBER: ${{ github.event.issue.number }}
           ISSUE_IS_PULL_REQUEST: ${{ github.event.issue.pull_request != null }}
           PAYLOAD_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR_ASSOCIATION: ${{ github.event.issue.author_association || github.event.pull_request.author_association }}
         run: |
           set -euo pipefail
+          case "${AUTHOR_ASSOCIATION}" in
+            OWNER | MEMBER | COLLABORATOR) ;;
+            *)
+              echo "run_claude=false" >> "${GITHUB_OUTPUT}"
+              echo "Skipping: the author of this issue or pull request is not an OWNER, MEMBER, or COLLABORATOR (association '${AUTHOR_ASSOCIATION:-unknown}')."
+              exit 0
+              ;;
+          esac
           head_repository=""
           is_pull_request=true
           if [ "${EVENT_NAME}" = "issue_comment" ]; then
@@ -76,7 +88,7 @@ jobs:
       contents: read
       pull-requests: read
       issues: read
-      id-token: write # Required for the action's OIDC token exchange
+      id-token: write # Required: the action exchanges it for its GitHub App token
       actions: read # Required for Claude to read CI results on PRs
     steps:
       - name: Checkout repository
@@ -85,17 +97,11 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
-        with:
-          python-version: "3.12"
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@ae62891fec2bb8e7d6c99fc78c9fec3a63790f8d # v10.0.0
-
-      - name: Sync dependencies
-        run: uv sync --all-extras
-
+      # This job installs no dependencies and gives Claude no command that runs
+      # code from the repository (no uv, pytest, build, or interpreter). Tests
+      # run in the CI workflow, which uses no secrets, on the commits that
+      # Claude pushes. Claude reads the results with the `actions: read`
+      # permission.
       - name: Run Claude Code
         id: claude
         uses: anthropics/claude-code-action@6b082c41935b4c8a3b8b0ef85ba4ba4d9eeb8975 # v1.0.189
@@ -109,12 +115,10 @@ jobs:
           # Optional: Give a custom prompt to Claude. If this is not specified, Claude will perform the instructions specified in the comment that tagged it.
           # prompt: 'Update the pull request description to include a summary of changes.'
 
-          # Restrict Claude to only the Bash commands needed in this repository.
-          # `uv run` is limited to the project's check tools. They still run
-          # repository code, which is acceptable only because the gate job
-          # skips pull requests from forks.
+          # No `claude_args` here: the action's own tool list applies (file
+          # edits and a fixed set of git commands). Do not add an
+          # `--allowed-tools` rule for uv, pytest, a build, or an interpreter.
+          # Each of them runs code from the checked-out branch in a job that
+          # holds secrets and a token that can push.
           # See https://github.com/anthropics/claude-code-action/blob/main/docs/usage.md
           # or https://code.claude.com/docs/en/cli-reference for available options.
-          claude_args: >
-            --allowed-tools
-            Bash(uv sync:*),Bash(uv build:*),Bash(uv run pytest:*),Bash(uv run ruff:*),Bash(uv run mypy:*),Bash(uv run interrogate:*)
