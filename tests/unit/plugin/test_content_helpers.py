@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from tests.unit.plugin._content import (
+    PERMISSION_NOTE_RULES,
     UNTRUSTED_DATA_HEADING,
     UNTRUSTED_DATA_REMINDER,
     UNTRUSTED_DATA_RULES,
@@ -23,13 +24,15 @@ from tests.unit.plugin._content import (
     forbidden_text_violations,
     has_contents_list,
     import_violations,
+    injection_grant_violations,
     injection_violations,
+    is_analysis_skill,
     iter_links,
     markdown_section,
     parse_frontmatter,
     parse_help_args,
     parse_version_floor,
-    runs_mixpanel_code,
+    permission_note_violations,
     split_markdown,
     system_python_violations,
     untrusted_data_violations,
@@ -448,21 +451,62 @@ class TestVersionFloorViolations:
 
 
 class TestAllowedToolsViolations:
-    """``allowed_tools_violations`` rejects system Python and bare ``mp`` grants."""
+    """``allowed_tools_violations`` accepts only look-ups and a skill's own script."""
 
-    def test_venv_grants_pass(self) -> None:
-        """The plugin venv interpreter and CLI patterns are allowed."""
+    def test_look_up_grants_pass(self) -> None:
+        """The read-only look-ups of the analysis skills are allowed."""
         value = (
-            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python *) "
-            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp *) Read Write Edit "
-            "WebFetch(domain:mixpanel.github.io)"
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version) "
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help) "
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help *) "
+            "Read(/${CLAUDE_SKILL_DIR}/**) WebFetch(domain:mixpanel.github.io)"
         )
         assert allowed_tools_violations(SAMPLE, value) == []
 
     def test_read_only_mp_grants_pass(self) -> None:
         """The three exact read-only ``mp`` grants for the look-up fallback pass."""
-        value = "Bash(mp --version) Bash(mp help) Bash(mp help *) Read"
+        value = "Bash(mp --version) Bash(mp help) Bash(mp help *)"
         assert allowed_tools_violations(SAMPLE, value) == []
+
+    def test_own_script_grants_pass(self) -> None:
+        """The fixed scripts of the ``setup`` and ``auth`` skills are allowed."""
+        value = (
+            "Bash(bash ${CLAUDE_SKILL_DIR}/scripts/setup.sh ${CLAUDE_PLUGIN_DATA}/venv) "
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python "
+            "${CLAUDE_PLUGIN_ROOT}/skills/auth/scripts/auth_manager.py *)"
+        )
+        assert allowed_tools_violations(SAMPLE, value) == []
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python -c *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp query *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python other.py *)",
+            "Bash",
+            "Bash(*)",
+            "Read",
+            "Read(/**)",
+            "Read(${CLAUDE_SKILL_DIR}/**)",
+            "Write",
+            "Edit",
+            "WebFetch",
+            "WebFetch(domain:example.com)",
+        ],
+    )
+    def test_general_grants_flagged(self, entry: str) -> None:
+        """A grant that runs code, writes, or reads any file is reported.
+
+        Args:
+            entry: One ``allowed-tools`` entry.
+        """
+        value = f"Bash(mp help) {entry} WebFetch(domain:mixpanel.github.io)"
+        found = allowed_tools_violations(SAMPLE, value)
+        assert len(found) == 1
+        assert entry in found[0]
 
     @pytest.mark.parametrize(
         "entry",
@@ -488,7 +532,8 @@ class TestAllowedToolsViolations:
         Args:
             entry: One ``allowed-tools`` entry.
         """
-        found = allowed_tools_violations(SAMPLE, f"Read {entry} Write")
+        value = f"Bash(mp help) {entry} WebFetch(domain:mixpanel.github.io)"
+        found = allowed_tools_violations(SAMPLE, value)
         assert len(found) == 1
         assert entry in found[0]
 
@@ -508,7 +553,8 @@ class TestAllowedToolsViolations:
         Args:
             entry: One ``allowed-tools`` entry.
         """
-        found = allowed_tools_violations(SAMPLE, f"Read {entry} Write")
+        value = f"Bash(mp help) {entry} WebFetch(domain:mixpanel.github.io)"
+        found = allowed_tools_violations(SAMPLE, value)
         assert len(found) == 1
         assert entry in found[0]
         assert "uv" in found[0]
@@ -560,7 +606,7 @@ class TestInjectionViolations:
     def test_clean_injection_passes(self) -> None:
         """A venv command with only ``${CLAUDE_...}`` substitutions passes."""
         text = (
-            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/python -m mixpanel_headless --version "
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version "
             '2>/dev/null || echo "run setup"`\n'
             "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help 2>/dev/null | grep -A 30 "
             '"^Workspace domains" || echo "none"`\n'
@@ -611,42 +657,98 @@ def _skill_with_section(rules: tuple[str, ...]) -> str:
     return f"# Skill\n\n{UNTRUSTED_DATA_HEADING}\n\n{body}\n\n## Workflow\n\nSteps.\n"
 
 
-class TestRunsMixpanelCode:
-    """``runs_mixpanel_code`` finds the two general grants."""
+class TestIsAnalysisSkill:
+    """``is_analysis_skill`` finds the API look-up grant of the plugin environment."""
 
     @pytest.mark.parametrize(
         "value",
         [
-            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python *) Read",
-            "Read Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp *)",
-            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp  *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help *) Bash(mp help *)",
+            "Bash(mp help) Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp  help  *)",
         ],
     )
-    def test_general_grants_count(self, value: str) -> None:
-        """The plugin's ``python`` or ``mp`` for any arguments is general execution.
+    def test_look_up_grant_counts(self, value: str) -> None:
+        """A skill that looks up the API with the environment's ``mp`` writes analysis code.
 
         Args:
             value: An ``allowed-tools`` value.
         """
-        assert runs_mixpanel_code(value) is True
+        assert is_analysis_skill(value) is True
 
     @pytest.mark.parametrize(
         "value",
         [
-            "Bash(mp --version) Bash(mp help) Bash(mp help *) Read",
+            "Bash(mp --version) Bash(mp help) Bash(mp help *)",
             "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python "
             "${CLAUDE_PLUGIN_ROOT}/skills/auth/scripts/auth_manager.py *)",
-            "Read Write Edit",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version)",
             "",
         ],
     )
-    def test_narrow_grants_do_not_count(self, value: str) -> None:
-        """A grant for one script or for the read-only look-ups is not general.
+    def test_other_grants_do_not_count(self, value: str) -> None:
+        """A grant for one script or for the ``PATH`` fallback alone does not count.
 
         Args:
             value: An ``allowed-tools`` value.
         """
-        assert runs_mixpanel_code(value) is False
+        assert is_analysis_skill(value) is False
+
+
+class TestInjectionGrantViolations:
+    """``injection_grant_violations`` accepts only pre-approved look-ups in ``!`` lines."""
+
+    def test_look_up_lines_pass(self) -> None:
+        """The version line and the help line with a filter and a fallback pass."""
+        text = (
+            "Installed: !`${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version 2>&1 "
+            '|| echo "not set up; run /mixpanel-headless:setup"`\n'
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help 2>/dev/null | grep -A 30 "
+            '"^Workspace domains" || echo "none (0.4.0 or later); run setup"`\n'
+        )
+        assert injection_grant_violations(SAMPLE, text) == []
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/python -m mixpanel_headless --version`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp query segmentation -e Login`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp account token`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help | head -5`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version; cat notes.txt`",
+            "!`ls`",
+        ],
+    )
+    def test_other_commands_flagged(self, line: str) -> None:
+        """A command that no skill pre-approves is reported, because it aborts the skill.
+
+        Args:
+            line: A line of skill markdown with one injection.
+        """
+        found = injection_grant_violations(SAMPLE, f"Intro.\n{line}\n")
+        assert len(found) == 1
+        assert "sample.md:2" in found[0]
+
+
+class TestPermissionNoteViolations:
+    """``permission_note_violations`` checks the sentences on permission prompts."""
+
+    def test_full_note_passes(self) -> None:
+        """Text with every sentence passes, wherever the sentences stand."""
+        text = "# Skill\n\n" + " ".join(PERMISSION_NOTE_RULES) + "\n"
+        assert permission_note_violations(SAMPLE, text) == []
+
+    @pytest.mark.parametrize("missing", range(len(PERMISSION_NOTE_RULES)))
+    def test_missing_sentence_flagged(self, missing: int) -> None:
+        """Each sentence that is absent gives one violation that quotes it.
+
+        Args:
+            missing: Index of the sentence that the text leaves out.
+        """
+        kept = [r for i, r in enumerate(PERMISSION_NOTE_RULES) if i != missing]
+        found = permission_note_violations(SAMPLE, " ".join(kept))
+        assert len(found) == 1
+        assert PERMISSION_NOTE_RULES[missing] in found[0]
 
 
 class TestMarkdownSection:

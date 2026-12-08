@@ -31,11 +31,14 @@ may include API changes.
   `auth` and `setup` skills apply it to the names and errors that they
   show. A new offline eval, `untrusted-data-injection`, checks that Claude reports
   an instruction in a property value and does not follow it.
-- Plugin: the same three skills no longer pre-approve `uv run` commands.
-  When a skill runs code in your own project's environment with
-  `uv run python`, Claude Code now asks you first. The plugin environment's
-  `python` and `mp` stay pre-approved, and the plugin README now states how
-  wide that pre-approval is.
+- Plugin: the same three skills now pre-approve only read-only look-ups:
+  `mp --version`, `mp help`, reads of the skill's own files, and fetches from
+  the documentation site. They no longer pre-approve the plugin
+  environment's `python`, other `mp` commands, `uv run`, file writes and
+  edits, or reads of other files. Those tools now follow your own Claude
+  Code permission settings, so in the default permission mode Claude Code
+  asks you before each analysis command. The "Permissions" section of the
+  plugin README gives the reason and shows how to allow more yourself.
 
 ### Added
 
