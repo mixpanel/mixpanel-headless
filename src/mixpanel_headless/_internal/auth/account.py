@@ -17,8 +17,17 @@ from __future__ import annotations
 import base64
 from typing import Annotated, Literal, NewType, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import Self
+
+from mixpanel_headless._internal.auth.credential_text import normalize_credential
 
 Region = Literal["us", "eu", "in"]
 """Supported Mixpanel data residency regions."""
@@ -96,9 +105,11 @@ class _AccountBase(BaseModel):
 
     - frozen instances (no in-place mutation)
     - ``extra='forbid'`` (unknown fields are rejected)
+    - validation errors omit the offending input, so a malformed secret
+      passed as a plain string is never echoed by ``str(ValidationError)``
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     name: Annotated[
         AccountName,
@@ -145,6 +156,29 @@ class ServiceAccount(_AccountBase):
 
     secret: SecretStr
     """Service account secret. Redacted in repr/str via Pydantic."""
+
+    @field_validator("secret")
+    @classmethod
+    def _normalize_secret(cls, value: SecretStr) -> SecretStr:
+        """Strip surrounding whitespace and reject control characters.
+
+        Args:
+            value: The candidate secret.
+
+        Returns:
+            The secret without leading or trailing whitespace.
+
+        Raises:
+            ValueError: The secret holds a control or non-printable
+                character; the message never contains the value.
+        """
+        return SecretStr(
+            normalize_credential(
+                value.get_secret_value(),
+                label="Service account secret",
+                header_safe=False,
+            )
+        )
 
     def auth_header(
         self,
@@ -235,6 +269,32 @@ class OAuthTokenAccount(_AccountBase):
 
     token_env: str | None = None
     """Env-var name to read the bearer from at resolution time."""
+
+    @field_validator("token")
+    @classmethod
+    def _normalize_token(cls, value: SecretStr | None) -> SecretStr | None:
+        """Strip surrounding whitespace and reject unusable characters.
+
+        Args:
+            value: The candidate inline token, or ``None`` when ``token_env``
+                is used.
+
+        Returns:
+            The token without leading or trailing whitespace, or ``None``.
+
+        Raises:
+            ValueError: The token holds whitespace, a control character, or a
+                non-ASCII character; the message never contains the value.
+        """
+        if value is None:
+            return None
+        return SecretStr(
+            normalize_credential(
+                value.get_secret_value(),
+                label="OAuth token",
+                header_safe=True,
+            )
+        )
 
     @model_validator(mode="after")
     def _validate_exactly_one_token_source(self) -> Self:

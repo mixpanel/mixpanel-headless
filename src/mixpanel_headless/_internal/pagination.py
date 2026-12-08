@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from mixpanel_headless._internal.redaction import safe_transport_error
 from mixpanel_headless.exceptions import (
     AuthenticationError,
     MixpanelHeadlessError,
@@ -192,11 +193,12 @@ def paginate_all(
                     timeout=client._default_timeout(url),
                 )
             except httpx.HTTPError as exc:
+                safe = safe_transport_error(exc, headers)
                 raise MixpanelHeadlessError(
-                    f"Network error during pagination: {exc}",
+                    f"Network error during pagination: {safe.text}",
                     code="NETWORK_ERROR",
-                    details={"path": path, "error": str(exc)},
-                ) from exc
+                    details={"path": path, "error": safe.text},
+                ) from safe.cause
 
             # Handle 429 with retry/backoff
             if response.status_code == 429:

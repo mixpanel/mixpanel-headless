@@ -33,6 +33,40 @@ may include API changes.
 - `MixpanelAPIClient.get_business_context_chain()`; the project read carries
   the organization context.
 
+### Security
+
+- Credentials no longer reach error messages, `details`, or tracebacks. A
+  bearer token with a trailing newline or space (a value read from a file,
+  or an environment variable that ends in `\n`) made `httpx` refuse the
+  request with `Illegal header value b'Bearer <token>\n'`, and the library
+  copied that text into `MixpanelHeadlessError`. A custom header value
+  (`MP_CUSTOM_HEADER_VALUE`, `[settings].custom_header`) was shown the same
+  way.
+- Service-account secrets and OAuth tokens lose surrounding whitespace where
+  they are read: `MP_SECRET`, `MP_OAUTH_TOKEN`, a `token_env` variable,
+  `config.toml`, `tokens.json`, and stdin. A token with a trailing newline
+  now authenticates. A value that is only whitespace, or that still holds a
+  control character (for a bearer token: any whitespace or non-ASCII
+  character), is rejected with a message that names the source and omits the
+  value: `ConfigError` for the environment and `config.toml`, `OAuthError`
+  for a `token_env` variable.
+- Where the library wraps an `httpx` error (API requests, the export stream,
+  pagination, the shortlink fetch, the lookup-table calls, and the `mp login`
+  region probe), a request that `httpx` refuses before it sends it gives the
+  fixed text "request rejected before it was sent (check credentials and
+  custom header values for whitespace or control characters)", and the
+  original exception is not chained. In any other transport error text, the
+  values of the request's `Authorization` and custom headers are masked as
+  `[REDACTED]`.
+- Validation errors for accounts and for `tokens.json` no longer include the
+  input value.
+
+### Fixed
+
+- `MixpanelAPIClient.register_lookup_table()` and `download_lookup_table()`
+  raise `MixpanelHeadlessError` (`HTTP_ERROR`) on a transport failure, as
+  every other call does, instead of the raw `httpx` exception.
+
 ## 0.5.0 — 2026-11-18
 
 Minor release with one breaking removal: the credential bridge is gone.

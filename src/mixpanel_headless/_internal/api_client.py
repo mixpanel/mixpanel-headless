@@ -51,6 +51,7 @@ from mixpanel_headless._internal.me import (
     WorkspaceView,
     select_workspace_id,
 )
+from mixpanel_headless._internal.redaction import safe_transport_error
 from mixpanel_headless._internal.report_links import web_host
 from mixpanel_headless._internal.response_validation import validate_response_models
 from mixpanel_headless.exceptions import (
@@ -1550,16 +1551,17 @@ class MixpanelAPIClient:
                 )
 
             except httpx.HTTPError as e:
+                safe = safe_transport_error(e, request_headers)
                 raise MixpanelHeadlessError(
-                    f"HTTP error: {e}",
+                    f"HTTP error: {safe.text}",
                     code="HTTP_ERROR",
                     details={
-                        "error": str(e),
+                        "error": safe.text,
                         "request_method": method,
                         "request_url": url,
                         "request_params": params,
                     },
-                ) from e
+                ) from safe.cause
 
         # Should not reach here, but satisfy type checker
         raise RateLimitError(
@@ -2149,16 +2151,17 @@ class MixpanelAPIClient:
                 return response.status_code, result
 
             except httpx.HTTPError as e:
+                safe = safe_transport_error(e, headers)
                 raise MixpanelHeadlessError(
-                    f"HTTP error: {e}",
+                    f"HTTP error: {safe.text}",
                     code="HTTP_ERROR",
                     details={
-                        "error": str(e),
+                        "error": safe.text,
                         "request_method": method,
                         "request_url": url,
                         "request_params": request_params,
                     },
-                ) from e
+                ) from safe.cause
 
         # Should not reach here, but satisfy type checker
         raise RateLimitError(
@@ -2885,11 +2888,12 @@ class MixpanelAPIClient:
             except httpx.HTTPError as e:
                 # Network/connection errors - retry if attempts remain
                 if attempt >= self._max_retries:
+                    safe = safe_transport_error(e, headers)
                     raise MixpanelHeadlessError(
-                        f"HTTP error during export: {e}",
+                        f"HTTP error during export: {safe.text}",
                         code="HTTP_ERROR",
-                        details={"error": str(e)},
-                    ) from e
+                        details={"error": safe.text},
+                    ) from safe.cause
                 time.sleep(self._calculate_backoff(attempt))
 
     def export_profiles(
@@ -5741,15 +5745,16 @@ class MixpanelAPIClient:
                     timeout=DEFAULT_APP_TIMEOUT_S,
                 )
             except httpx.HTTPError as e:
+                safe = safe_transport_error(e, headers)
                 raise MixpanelHeadlessError(
-                    f"HTTP error: {e}",
+                    f"HTTP error: {safe.text}",
                     code="HTTP_ERROR",
                     details={
-                        "error": str(e),
+                        "error": safe.text,
                         "request_method": "GET",
                         "request_url": url,
                     },
-                ) from e
+                ) from safe.cause
             if response.status_code != 429:
                 return response
             retry_after = self._parse_retry_after(response)
@@ -9124,15 +9129,27 @@ class MixpanelAPIClient:
         """
         path = self.maybe_scoped_path("data-definitions/lookup-tables/")
         url = self._build_url("app", path)
-        auth_header = self._get_auth_header()
+        headers = self._request_headers({"Authorization": self._get_auth_header()})
         client = self._ensure_client()
-        response = client.request(
-            "POST",
-            url,
-            data=form_data,
-            headers=self._request_headers({"Authorization": auth_header}),
-            timeout=self._default_timeout(url),
-        )
+        try:
+            response = client.request(
+                "POST",
+                url,
+                data=form_data,
+                headers=headers,
+                timeout=self._default_timeout(url),
+            )
+        except httpx.HTTPError as e:
+            safe = safe_transport_error(e, headers)
+            raise MixpanelHeadlessError(
+                f"HTTP error: {safe.text}",
+                code="HTTP_ERROR",
+                details={
+                    "error": safe.text,
+                    "request_method": "POST",
+                    "request_url": url,
+                },
+            ) from safe.cause
         if response.status_code >= 400:
             self._handle_response(
                 response,
@@ -9320,7 +9337,7 @@ class MixpanelAPIClient:
         """
         path = self.maybe_scoped_path("data-definitions/lookup-tables/download/")
         url = self._build_url("app", path)
-        auth_header = self._get_auth_header()
+        headers = self._request_headers({"Authorization": self._get_auth_header()})
         client = self._ensure_client()
         params: dict[str, str] = {
             "data-group-id": str(data_group_id),
@@ -9329,13 +9346,26 @@ class MixpanelAPIClient:
             params["file-name"] = file_name
         if limit is not None:
             params["limit"] = str(limit)
-        response = client.request(
-            "GET",
-            url,
-            params=params,
-            headers=self._request_headers({"Authorization": auth_header}),
-            timeout=self._default_timeout(url),
-        )
+        try:
+            response = client.request(
+                "GET",
+                url,
+                params=params,
+                headers=headers,
+                timeout=self._default_timeout(url),
+            )
+        except httpx.HTTPError as e:
+            safe = safe_transport_error(e, headers)
+            raise MixpanelHeadlessError(
+                f"HTTP error: {safe.text}",
+                code="HTTP_ERROR",
+                details={
+                    "error": safe.text,
+                    "request_method": "GET",
+                    "request_url": url,
+                    "request_params": params,
+                },
+            ) from safe.cause
         if response.status_code >= 400:
             # Delegate error handling
             self._handle_response(

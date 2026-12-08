@@ -11,6 +11,7 @@ Private infrastructure powering `mixpanel_headless`'s programmable interface to 
 | `client_metadata.py` | `QUERY_ORIGIN` constant + `get_user_agent()` / `set_entry_point()` helpers — single source of truth for outbound client identification |
 | `me.py` | `MeService` + per-account `MeCache` (`~/.mp/accounts/{name}/me.json`) |
 | `pagination.py` | Cursor-based App API pagination |
+| `redaction.py` | `safe_transport_error` — every site that copies an `httpx` error into a `MixpanelHeadlessError` message or `details` calls it and chains only the cause it returns. An `httpx.LocalProtocolError` (which `h11` words as `Illegal header value b'Bearer <token>\n'`) gets a fixed text; in other errors the values of the request headers are masked |
 | `report_links.py` | Pure, stdlib-only report-link grammar: `parse_report_link` (total parser for report URLs, bare slugs, shortlinks, boards, legacy hashes), `build_slug_url` / `build_bookmark_url`, `generate_slug`; the `SLUG_APP_FOR_TYPE` table is the one line to change if the Insights app stops switching type from a funnels / retention slug |
 | `io_utils.py` | `atomic_write_bytes` — `O_EXCL` + `os.replace` writes with explicit mode bits |
 | `auth/` | The auth subsystem — see [`../auth_types.py`](../auth_types.py) for the public re-export and [`../../../context/auth-architecture-redesign.md`](../../../context/auth-architecture-redesign.md) for the design |
@@ -24,6 +25,7 @@ Private infrastructure powering `mixpanel_headless`'s programmable interface to 
 | `auth/client_registration.py` | Dynamic Client Registration (RFC 7591) |
 | `auth/storage.py` | `account_dir` / `ensure_account_dir` (per-account `~/.mp/accounts/{name}/` at `0o700`; files at `0o600`) |
 | `auth/token.py` | `OAuthTokens`, `OAuthClientInfo` |
+| `auth/credential_text.py` | `normalize_credential` — strips a secret or token where it enters (env, `config.toml`, `tokens.json`, stdin) and rejects a value that still holds a control character (for a bearer token: any whitespace or non-ASCII character) with a message that omits the value |
 | `query/` | Query engine builders and validators (`user_builders.py`, `user_validators.py`) |
 | `services/` | Domain services: `DiscoveryService` (events, properties, funnels, cohorts, bookmarks, lexicon), `LiveQueryService` (segmentation, retention) |
 | `help/` | Built-in API reference behind `mixpanel_headless.reference` and `mp help`; offline — no network, no config read, never constructs a `Workspace` |

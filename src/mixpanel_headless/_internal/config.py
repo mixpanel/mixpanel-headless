@@ -27,6 +27,7 @@ else:  # pragma: no cover - py3.10 fallback (tomllib added in 3.11)
 
 import tomli_w
 from pydantic import (
+    ConfigDict,
     SecretStr,
     TypeAdapter,
     ValidationError,
@@ -61,7 +62,10 @@ _DEFAULT_CONFIG_PATH = Path.home() / ".mp" / "config.toml"
 # =============================================================================
 
 
-_account_adapter: TypeAdapter[Account] = TypeAdapter(Account)
+_account_adapter: TypeAdapter[Account] = TypeAdapter(
+    Account, config=ConfigDict(hide_input_in_errors=True)
+)
+"""Validates ``[accounts.NAME]`` blocks; its errors never echo a secret."""
 
 
 def _account_from_block(name: str, block: dict[str, Any]) -> Account:

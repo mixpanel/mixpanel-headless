@@ -33,6 +33,11 @@ regions: st.SearchStrategy[Region] = st.sampled_from(["us", "eu", "in"])
 project_ids = st.from_regex(r"^[1-9][0-9]{0,9}$", fullmatch=True)
 workspace_ids = st.integers(min_value=1, max_value=2**31 - 1)
 non_empty_text = st.text(min_size=1, max_size=64)
+credential_text = st.text(
+    alphabet=st.characters(min_codepoint=0x21, max_codepoint=0x7E),
+    min_size=1,
+    max_size=64,
+)
 
 
 @st.composite
@@ -42,7 +47,7 @@ def service_accounts(draw: st.DrawFn) -> ServiceAccount:
         name=draw(account_names),
         region=draw(regions),
         username=draw(non_empty_text),
-        secret=SecretStr(draw(non_empty_text)),
+        secret=SecretStr(draw(credential_text)),
     )
 
 
@@ -58,7 +63,7 @@ def oauth_token_accounts(draw: st.DrawFn) -> OAuthTokenAccount:
     return OAuthTokenAccount(
         name=draw(account_names),
         region=draw(regions),
-        token=SecretStr(draw(non_empty_text)),
+        token=SecretStr(draw(credential_text)),
     )
 
 
