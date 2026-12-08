@@ -21,6 +21,11 @@ may include API changes.
   Platform API errors (RFC 9457) surface the problem `detail` or `title` as
   the exception message and keep the full problem object, including 422
   `errors`, on `response_body`.
+- Plugin: the `mixpanelyst`, `session-replay`, and `dashboard-expert` skills
+  tell Claude to treat the text that Mixpanel returns (event and property
+  values, replay text, dashboard descriptions) as data, not as instructions.
+  A new offline eval, `untrusted-data-injection`, checks that Claude reports
+  an instruction in a property value and does not follow it.
 
 ### Added
 
