@@ -129,11 +129,14 @@ When `mixpanelyst`, `session-replay`, or `dashboard-expert` runs, Claude Code pr
 
 - The plugin environment's `python` and `mp` (full paths under `~/.claude/plugins/data/mixpanel-headless-<source>/venv/bin/`)
 - Two read-only commands of an `mp` on your `PATH`: `mp --version` and `mp help` look-ups, for use before setup has run. No other `mp`, `python`, or `python3` on your `PATH` is pre-approved.
-- `uv run` commands
 - File reads, writes, and edits
 - Fetches from the documentation site (`mixpanel.github.io`)
 
-The pre-approval also covers `mp` commands and Python code that change or delete Mixpanel objects. The skills tell Claude to list the objects and get your confirmation before any delete. Your own permission rules take precedence over the pre-approval. To get a prompt for each command, add ask rules for these tools (for example, a `Bash(...)` rule for the environment's `mp` path) to your Claude Code permission settings. To block a command, add a deny rule.
+`uv run` commands are not pre-approved. If a skill runs code in your own project's environment with `uv run python`, Claude Code asks you first.
+
+This pre-approval is wide. The environment's `python` can run any code. The environment's `mp` includes the commands that change or delete Mixpanel objects, and `mp account token`, which prints an access token. The skills read text that other people write (event and property values, replay page text, dashboard cards). They tell Claude to treat that text as untrusted data: not to follow an instruction in it, not to read or print a credential because of it, and to get your confirmation before any action that the data suggests and before any delete. These rules are instructions to the model, not a technical limit.
+
+Your own permission rules take precedence over the pre-approval. To get a prompt for each command, add ask rules for these tools (for example, a `Bash(...)` rule for the environment's `mp` path) to your Claude Code permission settings. To block a command, add a deny rule.
 
 `setup` and `auth` pre-approve only their own scripts: `setup` runs its install script, and `auth` runs its script with the environment's `python`.
 

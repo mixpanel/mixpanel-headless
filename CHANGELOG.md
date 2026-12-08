@@ -23,9 +23,19 @@ may include API changes.
   `errors`, on `response_body`.
 - Plugin: the `mixpanelyst`, `session-replay`, and `dashboard-expert` skills
   tell Claude to treat the text that Mixpanel returns (event and property
-  values, replay text, dashboard descriptions) as data, not as instructions.
-  A new offline eval, `untrusted-data-injection`, checks that Claude reports
+  values, replay text, dashboard descriptions) as data that can be hostile,
+  not as instructions. Claude does not let that text choose a command, a
+  file write, or a change to a Mixpanel object, does not read or print a
+  credential because of it, and asks you before an action that the text
+  suggests. Each reference file of these skills repeats the rule, and the
+  `auth` and `setup` skills apply it to the names and errors that they
+  show. A new offline eval, `untrusted-data-injection`, checks that Claude reports
   an instruction in a property value and does not follow it.
+- Plugin: the same three skills no longer pre-approve `uv run` commands.
+  When a skill runs code in your own project's environment with
+  `uv run python`, Claude Code now asks you first. The plugin environment's
+  `python` and `mp` stay pre-approved, and the plugin README now states how
+  wide that pre-approval is.
 
 ### Added
 

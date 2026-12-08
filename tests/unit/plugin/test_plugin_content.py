@@ -33,6 +33,7 @@ from tests.unit.plugin._content import (
     PLUGIN_ROOT,
     PYTHON_LANGS,
     SKILLS_ROOT,
+    UNTRUSTED_OUTPUT_NOTE,
     allowed_tools_violations,
     check_help_query,
     extract_help_queries,
@@ -50,9 +51,12 @@ from tests.unit.plugin._content import (
     reference_files,
     rel,
     report,
+    runs_mixpanel_code,
     shipped_text_files,
     skill_dirs,
     system_python_violations,
+    untrusted_data_violations,
+    untrusted_reminder_violations,
     version_floor_violations,
     workspace_call_violations,
 )
@@ -405,10 +409,11 @@ class TestPluginPythonEnvironment:
     """
 
     def test_allowed_tools_do_not_grant_system_python(self) -> None:
-        """No ``allowed-tools`` grants the system Python or a bare ``mp``.
+        """No ``allowed-tools`` grants the system Python, a bare ``mp``, or ``uv``.
 
         ``Bash(mp --version)``, ``Bash(mp help)``, and ``Bash(mp help *)`` are
         the only bare-``mp`` grants allowed. They cover the read-only look-up fallback before setup.
+        ``uv run`` is not pre-approved, because it runs any command of the user's project.
         """
         violations: list[str] = []
         for skill in skill_dirs():
@@ -437,3 +442,63 @@ class TestPluginPythonEnvironment:
         for path in _skill_markdown():
             violations.extend(injection_violations(path, read(path)))
         assert not violations, report("Shell injection lines", violations)
+
+
+def _data_skills() -> list[Path]:
+    """List the skills whose ``allowed-tools`` pre-approve general execution.
+
+    Returns:
+        The directories of the skills that run Mixpanel code without a
+        prompt (the plugin's ``python`` or ``mp`` for any arguments).
+    """
+    found: list[Path] = []
+    for skill in skill_dirs():
+        entry = skill / "SKILL.md"
+        meta = parse_frontmatter(read(entry)) if entry.is_file() else None
+        if meta and runs_mixpanel_code(meta.get("allowed-tools", "")):
+            found.append(skill)
+    return found
+
+
+class TestUntrustedDataGuidance:
+    """Each place that shows Mixpanel text says that the text is data.
+
+    Mixpanel returns text that other people write: event and property
+    values, replay page text, dashboard cards. A skill that reads it and
+    can act without a prompt tells the model not to follow it.
+    """
+
+    def test_some_skills_run_mixpanel_code(self) -> None:
+        """The scan finds the skills that pre-approve general execution."""
+        names = {skill.name for skill in _data_skills()}
+        assert {"mixpanelyst", "session-replay", "dashboard-expert"} <= names
+
+    def test_skills_that_run_mixpanel_code_carry_the_section(self) -> None:
+        """Each such skill has the untrusted-data section with every shared rule."""
+        violations: list[str] = []
+        for skill in _data_skills():
+            entry = skill / "SKILL.md"
+            violations.extend(untrusted_data_violations(entry, read(entry)))
+        assert not violations, report("Untrusted-data section", violations)
+
+    def test_their_references_carry_the_reminder(self) -> None:
+        """Each reference file of such a skill points back at the section."""
+        violations: list[str] = []
+        for skill in _data_skills():
+            for ref in reference_files(skill):
+                violations.extend(untrusted_reminder_violations(ref, read(ref)))
+        assert not violations, report("Untrusted-data reminder", violations)
+
+    def test_other_skills_mark_the_text_they_show_as_data(self) -> None:
+        """A skill without general execution still says not to follow shown text."""
+        data_skills = set(_data_skills())
+        violations: list[str] = []
+        for skill in skill_dirs():
+            entry = skill / "SKILL.md"
+            if skill in data_skills or not entry.is_file():
+                continue
+            if UNTRUSTED_OUTPUT_NOTE not in read(entry):
+                violations.append(
+                    f"{rel(entry)}:1: no sentence that starts {UNTRUSTED_OUTPUT_NOTE!r}"
+                )
+        assert not violations, report("Untrusted output note", violations)

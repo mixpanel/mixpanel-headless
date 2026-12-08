@@ -13,6 +13,9 @@ from pathlib import Path
 import pytest
 
 from tests.unit.plugin._content import (
+    UNTRUSTED_DATA_HEADING,
+    UNTRUSTED_DATA_REMINDER,
+    UNTRUSTED_DATA_RULES,
     CodeBlock,
     allowed_tools_violations,
     check_help_query,
@@ -22,11 +25,15 @@ from tests.unit.plugin._content import (
     import_violations,
     injection_violations,
     iter_links,
+    markdown_section,
     parse_frontmatter,
     parse_help_args,
     parse_version_floor,
+    runs_mixpanel_code,
     split_markdown,
     system_python_violations,
+    untrusted_data_violations,
+    untrusted_reminder_violations,
     version_floor_violations,
     workspace_call_violations,
 )
@@ -447,7 +454,7 @@ class TestAllowedToolsViolations:
         """The plugin venv interpreter and CLI patterns are allowed."""
         value = (
             "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python *) "
-            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp *) Bash(uv run *) Read Write Edit "
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp *) Read Write Edit "
             "WebFetch(domain:mixpanel.github.io)"
         )
         assert allowed_tools_violations(SAMPLE, value) == []
@@ -484,6 +491,27 @@ class TestAllowedToolsViolations:
         found = allowed_tools_violations(SAMPLE, f"Read {entry} Write")
         assert len(found) == 1
         assert entry in found[0]
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "Bash(uv run *)",
+            "Bash(uv run:*)",
+            "Bash(uv run python *)",
+            "Bash(uv *)",
+            "Bash(uv:*)",
+        ],
+    )
+    def test_uv_grants_flagged(self, entry: str) -> None:
+        """Each ``uv`` grant is reported, because ``uv run`` runs any command.
+
+        Args:
+            entry: One ``allowed-tools`` entry.
+        """
+        found = allowed_tools_violations(SAMPLE, f"Read {entry} Write")
+        assert len(found) == 1
+        assert entry in found[0]
+        assert "uv" in found[0]
 
 
 class TestSystemPythonViolations:
@@ -563,3 +591,139 @@ class TestInjectionViolations:
     def test_plain_bang_text_is_ignored(self) -> None:
         """An exclamation mark before ordinary code is not an injection."""
         assert injection_violations(SAMPLE, "Done!`x` is fine?\n") == []
+
+
+# =============================================================================
+# Untrusted-data guidance
+# =============================================================================
+
+
+def _skill_with_section(rules: tuple[str, ...]) -> str:
+    """Build skill text whose untrusted-data section holds ``rules``.
+
+    Args:
+        rules: The lines to put in the section.
+
+    Returns:
+        Markdown with a title, the section, and a section after it.
+    """
+    body = "\n".join(rules)
+    return f"# Skill\n\n{UNTRUSTED_DATA_HEADING}\n\n{body}\n\n## Workflow\n\nSteps.\n"
+
+
+class TestRunsMixpanelCode:
+    """``runs_mixpanel_code`` finds the two general grants."""
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python *) Read",
+            "Read Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp  *)",
+        ],
+    )
+    def test_general_grants_count(self, value: str) -> None:
+        """The plugin's ``python`` or ``mp`` for any arguments is general execution.
+
+        Args:
+            value: An ``allowed-tools`` value.
+        """
+        assert runs_mixpanel_code(value) is True
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            "Bash(mp --version) Bash(mp help) Bash(mp help *) Read",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python "
+            "${CLAUDE_PLUGIN_ROOT}/skills/auth/scripts/auth_manager.py *)",
+            "Read Write Edit",
+            "",
+        ],
+    )
+    def test_narrow_grants_do_not_count(self, value: str) -> None:
+        """A grant for one script or for the read-only look-ups is not general.
+
+        Args:
+            value: An ``allowed-tools`` value.
+        """
+        assert runs_mixpanel_code(value) is False
+
+
+class TestMarkdownSection:
+    """``markdown_section`` returns the text under one heading."""
+
+    def test_body_ends_at_the_next_heading_of_the_same_level(self) -> None:
+        """The section stops before the next ``##`` heading."""
+        text = "# T\n\n## A\n\none\ntwo\n\n## B\n\nthree\n"
+        assert markdown_section(text, "## A") == "\none\ntwo\n"
+
+    def test_body_ends_at_a_higher_heading(self) -> None:
+        """A ``#`` heading ends a ``##`` section."""
+        text = "## A\none\n# Top\ntwo\n"
+        assert markdown_section(text, "## A") == "one"
+
+    def test_deeper_headings_stay_in_the_section(self) -> None:
+        """A ``###`` heading belongs to its ``##`` section."""
+        text = "## A\none\n### Deep\ntwo\n## B\n"
+        assert markdown_section(text, "## A") == "one\n### Deep\ntwo"
+
+    def test_last_section_runs_to_the_end(self) -> None:
+        """A section with no heading after it runs to the end of the text."""
+        assert markdown_section("## A\none\ntwo\n", "## A") == "one\ntwo"
+
+    def test_absent_heading_gives_none(self) -> None:
+        """A heading that the text does not hold gives ``None``."""
+        assert markdown_section("## A\none\n", "## B") is None
+
+
+class TestUntrustedDataViolations:
+    """``untrusted_data_violations`` needs the section and every shared rule."""
+
+    def test_complete_section_passes(self) -> None:
+        """A section with every shared rule has no violation."""
+        text = _skill_with_section(UNTRUSTED_DATA_RULES)
+        assert untrusted_data_violations(SAMPLE, text) == []
+
+    def test_absent_section_is_one_violation(self) -> None:
+        """A skill without the heading is reported once."""
+        found = untrusted_data_violations(SAMPLE, "# Skill\n\n## Workflow\n")
+        assert len(found) == 1
+        assert UNTRUSTED_DATA_HEADING in found[0]
+
+    def test_each_missing_rule_is_reported(self) -> None:
+        """Each shared rule that the section lacks is one violation."""
+        text = _skill_with_section(UNTRUSTED_DATA_RULES[:-2])
+        found = untrusted_data_violations(SAMPLE, text)
+        assert len(found) == 2
+        assert UNTRUSTED_DATA_RULES[-1] in found[1]
+
+    def test_rule_outside_the_section_does_not_count(self) -> None:
+        """A rule under a different heading does not satisfy the check."""
+        text = _skill_with_section(UNTRUSTED_DATA_RULES[1:])
+        text += f"\n{UNTRUSTED_DATA_RULES[0]}\n"
+        found = untrusted_data_violations(SAMPLE, text)
+        assert len(found) == 1
+        assert UNTRUSTED_DATA_RULES[0] in found[0]
+
+
+class TestUntrustedReminderViolations:
+    """``untrusted_reminder_violations`` needs the reminder near the top."""
+
+    def test_reminder_near_the_top_passes(self) -> None:
+        """The reminder on the third line has no violation."""
+        text = f"# Topic\n\n{UNTRUSTED_DATA_REMINDER}\n\nBody.\n"
+        assert untrusted_reminder_violations(SAMPLE, text) == []
+
+    def test_absent_reminder_is_reported(self) -> None:
+        """A file without the reminder is reported."""
+        assert len(untrusted_reminder_violations(SAMPLE, "# Topic\n\nBody.\n")) == 1
+
+    def test_reminder_far_from_the_top_is_reported(self) -> None:
+        """The reminder below the first ten lines does not count."""
+        text = "# Topic\n" + "line\n" * 10 + f"{UNTRUSTED_DATA_REMINDER}\n"
+        assert len(untrusted_reminder_violations(SAMPLE, text)) == 1
+
+    def test_reworded_reminder_is_reported(self) -> None:
+        """Text that only resembles the reminder does not count."""
+        text = f"# Topic\n\n{UNTRUSTED_DATA_REMINDER} Extra words.\n"
+        assert len(untrusted_reminder_violations(SAMPLE, text)) == 1

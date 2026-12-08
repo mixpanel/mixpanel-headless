@@ -267,7 +267,7 @@ plugin-check-version:
 # on this machine; --trust-plugin answers the first-run prompt for this repo's plugin.
 # Run the offline plugin eval suite (costs model calls; not part of `check`)
 plugin-eval *args:
-    claude plugin eval mixpanel-plugin --tag offline --allow-tools "Bash(mp --version)" "Bash(mp help)" "Bash(mp help *)" "Bash(uv run *)" "Bash(*/venv/bin/mp *)" "Bash(*/venv/bin/python *)" Read Grep Glob Write Edit "WebFetch(domain:mixpanel.github.io)" --no-publish --trust-plugin {{ args }}
+    claude plugin eval mixpanel-plugin --tag offline --allow-tools "Bash(mp --version)" "Bash(mp help)" "Bash(mp help *)" "Bash(*/venv/bin/mp *)" "Bash(*/venv/bin/python *)" Read Grep Glob Write Edit "WebFetch(domain:mixpanel.github.io)" --no-publish --trust-plugin {{ args }}
 
 # Plugin statistics: skills, entry-file lines, reference files
 plugin-stats:
