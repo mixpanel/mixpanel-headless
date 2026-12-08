@@ -244,7 +244,8 @@ def _assert_no_secret(error: BaseException) -> None:
     """Assert that the secret is in no rendering of ``error``.
 
     Args:
-        error: The exception to render (message, repr, details, traceback).
+        error: The exception to render (message, repr, details, the
+            ``to_dict()`` payload of a library exception, traceback).
     """
     details = getattr(error, "details", {})
     rendered = [
@@ -253,6 +254,8 @@ def _assert_no_secret(error: BaseException) -> None:
         json.dumps(details, default=str),
         "".join(traceback.format_exception(error)),
     ]
+    if isinstance(error, MixpanelHeadlessError):
+        rendered.append(json.dumps(error.to_dict(), default=str))
     for text in rendered:
         assert SECRET not in text
 
