@@ -16,6 +16,8 @@ import re
 from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
+from mixpanel_headless._internal.client_metadata import get_user_agent
+
 LOCAL_PROTOCOL_ERROR_MESSAGE = (
     "request rejected before it was sent (check credentials and custom "
     "header values for whitespace or control characters)"
@@ -33,18 +35,12 @@ only where it stands alone. A mask for every occurrence would rewrite the
 longer words that contain it.
 """
 
-_CONTENT_NEGOTIATION_HEADERS = frozenset(
-    {
-        "accept",
-        "accept-encoding",
-        "accept-language",
-        "content-encoding",
-        "content-length",
-        "content-type",
-        "user-agent",
-    }
-)
-"""Lowercase names of request headers whose values are never credentials."""
+_LIBRARY_HEADER_VALUES: Mapping[str, str] = {"accept-encoding": "gzip"}
+"""Lowercase header names and the fixed public value that the library sends.
+
+The ``User-Agent`` value changes with the version and the entry point, so
+:func:`_is_library_value` reads it from :func:`get_user_agent`.
+"""
 
 _AUTH_SCHEME_VALUE = re.compile(r"\b(Bearer|Basic)\s+[^\s'\"]+", re.IGNORECASE)
 """A ``Bearer`` or ``Basic`` scheme word and the value after it."""
@@ -83,6 +79,26 @@ def _shown_forms(value: str) -> set[str]:
     return forms
 
 
+def _is_library_value(name: str, value: str) -> bool:
+    """Return whether a header holds the value that the library itself sets.
+
+    Such a value is public, so it is not masked. The header name alone does
+    not decide this: a custom header can use any name, ``User-Agent``
+    included, and its value can be a credential.
+
+    Args:
+        name: The header name.
+        value: The header value.
+
+    Returns:
+        ``True`` when ``value`` is the library's own value for ``name``.
+    """
+    lowered = name.lower()
+    if lowered == "user-agent":
+        return value == get_user_agent()
+    return _LIBRARY_HEADER_VALUES.get(lowered) == value
+
+
 def _header_secrets(headers: Mapping[str, str]) -> list[str]:
     """Return the header values to mask in error text, longest first.
 
@@ -96,12 +112,12 @@ def _header_secrets(headers: Mapping[str, str]) -> list[str]:
         headers: The headers of the failed request.
 
     Returns:
-        The non-empty candidates from every header that is not a
-        content-negotiation header.
+        The non-empty candidates from every header, except a header that
+        holds the value that the library itself sets.
     """
     secrets: set[str] = set()
     for name, value in headers.items():
-        if name.lower() in _CONTENT_NEGOTIATION_HEADERS:
+        if _is_library_value(name, value):
             continue
         whole = value.strip()
         credential = whole.partition(" ")[2].strip()
@@ -202,9 +218,10 @@ def safe_transport_error(
         error: The exception raised by ``httpx``.
         headers: The headers of the failed request. Each value is masked in
             its plain form and in its ``repr`` forms. A value shorter than
-            eight characters is masked only where it stands alone. The
-            values of content-negotiation headers such as ``User-Agent`` are
-            not masked.
+            eight characters is masked only where it stands alone. A
+            header that holds the library's own value, such as the default
+            ``User-Agent``, is not masked. A custom value under the same
+            name is masked.
 
     Returns:
         The safe text, and the exception to chain or ``None``.

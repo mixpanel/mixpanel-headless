@@ -25,7 +25,7 @@ import h11
 import httpx
 import pytest
 import typer
-from pydantic import SecretStr, ValidationError
+from pydantic import ConfigDict, SecretStr, TypeAdapter, ValidationError
 from typer.testing import CliRunner
 
 from mixpanel_headless import accounts as accounts_ns
@@ -33,6 +33,7 @@ from mixpanel_headless._internal import api_client as api_client_mod
 from mixpanel_headless._internal.api_client import MixpanelAPIClient
 from mixpanel_headless._internal.auth import region_probe as rp_mod
 from mixpanel_headless._internal.auth.account import (
+    Account,
     OAuthBrowserAccount,
     OAuthTokenAccount,
     Region,
@@ -46,6 +47,7 @@ from mixpanel_headless._internal.auth.resolver import resolve_session
 from mixpanel_headless._internal.auth.session import Project, Session
 from mixpanel_headless._internal.auth.token import OAuthTokens
 from mixpanel_headless._internal.auth.token_resolver import OnDiskTokenResolver
+from mixpanel_headless._internal.client_metadata import get_user_agent
 from mixpanel_headless._internal.config import ConfigManager
 from mixpanel_headless._internal.pagination import paginate_all
 from mixpanel_headless._internal.redaction import (
@@ -53,6 +55,7 @@ from mixpanel_headless._internal.redaction import (
     REDACTED,
     safe_transport_error,
 )
+from mixpanel_headless._literal_types import ALIAS_DOCS
 from mixpanel_headless.cli.main import app
 from mixpanel_headless.cli.utils import ExitCode, handle_errors
 from mixpanel_headless.exceptions import (
@@ -228,6 +231,27 @@ def _capturing_transport(seen: list[httpx.Headers]) -> httpx.MockTransport:
     return httpx.MockTransport(handler)
 
 
+def _quoting_transport() -> httpx.MockTransport:
+    """Build a transport whose error text quotes the secret.
+
+    Returns:
+        A mock transport that raises ``ConnectError`` for every request.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Fail with text that quotes the secret.
+
+        Args:
+            request: The outgoing request (unused).
+
+        Raises:
+            httpx.ConnectError: Always.
+        """
+        raise httpx.ConnectError(f"proxy rejected {SECRET}")
+
+    return httpx.MockTransport(handler)
+
+
 def _printed(text: str) -> str:
     """Remove all whitespace, so that a line wrap cannot hide the secret.
 
@@ -298,19 +322,27 @@ class TestSafeTransportError:
         assert safe.text == f"proxy rejected {REDACTED}"
         assert safe.cause is None
 
-    def test_content_negotiation_header_values_are_not_masked(self) -> None:
-        """Values such as the user agent and content type are not credentials."""
-        headers = {
-            "User-Agent": "mixpanel_headless/1.0",
-            "Accept-Encoding": "gzip, deflate",
-            "Content-Type": "application/json",
-        }
-        error = httpx.DecodingError(
-            "cannot decode application/json from mixpanel_headless/1.0 as gzip, deflate"
-        )
+    def test_library_header_values_are_not_masked(self) -> None:
+        """The values that the library itself sets are not credentials."""
+        user_agent = get_user_agent()
+        headers = {"User-Agent": user_agent, "Accept-Encoding": "gzip"}
+        error = httpx.DecodingError(f"cannot decode the gzip body for {user_agent}")
         safe = safe_transport_error(error, headers)
         assert safe.text == str(error)
         assert safe.cause is error
+
+    @pytest.mark.parametrize(
+        "name",
+        ["User-Agent", "user-agent", "Accept", "Accept-Encoding", "Content-Type"],
+    )
+    def test_custom_value_under_a_library_header_name_is_masked(
+        self, name: str
+    ) -> None:
+        """A credential in a header such as ``User-Agent`` is masked like any other."""
+        error = httpx.ConnectError(f"proxy rejected {SECRET}")
+        safe = safe_transport_error(error, {name: SECRET})
+        assert safe.text == f"proxy rejected {REDACTED}"
+        assert safe.cause is None
 
     @pytest.mark.parametrize(
         "headers",
@@ -820,6 +852,54 @@ class TestCredentialIngestion:
 
         assert SECRET not in str(exc_info.value)
 
+    @pytest.mark.parametrize(
+        "account",
+        [
+            {
+                "type": "oauth_token",
+                "name": "ci",
+                "region": "us",
+                "token": f"{SECRET} tail",
+            },
+            {
+                "type": "service_account",
+                "name": "sa",
+                "region": "us",
+                "username": "u",
+                "secret": f"{SECRET}\nrest",
+            },
+        ],
+        ids=["oauth-token", "service-account"],
+    )
+    def test_session_validation_error_hides_the_credential(
+        self, account: dict[str, str]
+    ) -> None:
+        """A raw account dict inside ``Session`` fails without the secret."""
+        with pytest.raises(ValidationError) as exc_info:
+            Session.model_validate({"account": account, "project": {"id": "12345"}})
+
+        assert SECRET not in str(exc_info.value)
+        assert SECRET not in repr(exc_info.value)
+
+    def test_documented_adapter_recipe_hides_the_credential(self) -> None:
+        """The recipe in the ``Account`` help text gives errors without the secret."""
+        assert "hide_input_in_errors=True" in ALIAS_DOCS["Account"]
+        adapter: TypeAdapter[Account] = TypeAdapter(
+            Account, config=ConfigDict(hide_input_in_errors=True)
+        )
+        with pytest.raises(ValidationError) as exc_info:
+            adapter.validate_python(
+                {
+                    "type": "oauth_token",
+                    "name": "ci",
+                    "region": "us",
+                    "token": f"{SECRET} tail",
+                }
+            )
+
+        assert SECRET not in str(exc_info.value)
+        assert SECRET not in repr(exc_info.value)
+
     def test_whitespace_only_token_is_rejected(self) -> None:
         """A token that is only whitespace is not an empty-looking success."""
         with pytest.raises(ValidationError):
@@ -1238,6 +1318,81 @@ class TestCustomHeaderValueIsChecked:
         assert CUSTOM_HEADER_NAME in exc_info.value.message
         _assert_no_secret(exc_info.value)
         assert not config_path.exists()
+
+
+class TestPerCallHeaderValueIsChecked:
+    """A header value passed to ``request()`` is stripped and checked."""
+
+    def test_padded_value_is_stripped(self) -> None:
+        """A per-call value with a trailing newline is sent without it."""
+        seen: list[httpx.Headers] = []
+        client = MixpanelAPIClient(
+            session=make_session(),
+            max_retries=0,
+            _transport=_capturing_transport(seen),
+        )
+        with client:
+            client.request(
+                "GET",
+                "https://mixpanel.com/api/app/me",
+                headers={CUSTOM_HEADER_NAME: PADDED_BEARER},
+            )
+
+        assert [headers[CUSTOM_HEADER_NAME] for headers in seen] == [SECRET]
+
+    @pytest.mark.parametrize("value", _BAD_HEADER_VALUES)
+    def test_bad_value_raises_config_error_without_the_value(self, value: str) -> None:
+        """A bad per-call value stops the call and names the header."""
+        seen: list[httpx.Headers] = []
+        client = MixpanelAPIClient(
+            session=make_session(),
+            max_retries=0,
+            _transport=_capturing_transport(seen),
+        )
+        with client, pytest.raises(ConfigError) as exc_info:
+            client.request(
+                "GET",
+                "https://mixpanel.com/api/app/me",
+                headers={CUSTOM_HEADER_NAME: value},
+            )
+
+        assert CUSTOM_HEADER_NAME in exc_info.value.message
+        assert "tail" not in exc_info.value.message
+        assert seen == []
+        _assert_no_secret(exc_info.value)
+
+
+class TestCustomValueUnderALibraryHeaderName:
+    """A custom value that replaces a header of the library is still masked."""
+
+    def test_env_value_named_user_agent_is_not_in_the_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """``MP_CUSTOM_HEADER_NAME=User-Agent`` does not exempt the value."""
+        monkeypatch.setenv("MP_CUSTOM_HEADER_NAME", "User-Agent")
+        monkeypatch.setenv("MP_CUSTOM_HEADER_VALUE", SECRET)
+        client = MixpanelAPIClient(
+            session=make_session(), max_retries=0, _transport=_quoting_transport()
+        )
+        with client, pytest.raises(MixpanelHeadlessError) as exc_info:
+            client.app_request("GET", "/projects/12345/dashboards")
+
+        assert REDACTED in exc_info.value.message
+        assert exc_info.value.__cause__ is None
+        _assert_no_secret(exc_info.value)
+
+    def test_session_header_named_user_agent_is_not_in_the_error(self) -> None:
+        """A ``User-Agent`` entry in ``Session.headers`` is masked too."""
+        session = make_session().replace(headers={"User-Agent": SECRET})
+        client = MixpanelAPIClient(
+            session=session, max_retries=0, _transport=_quoting_transport()
+        )
+        with client, pytest.raises(MixpanelHeadlessError) as exc_info:
+            client.app_request("GET", "/projects/12345/dashboards")
+
+        assert REDACTED in exc_info.value.message
+        assert exc_info.value.__cause__ is None
+        _assert_no_secret(exc_info.value)
 
 
 # ---- what a user or a tool reads -------------------------------------------

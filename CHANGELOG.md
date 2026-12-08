@@ -59,7 +59,8 @@ may include API changes.
   that is only whitespace, or that holds a control character or a non-ASCII
   character, raises `ConfigError` that names the variable or the header and
   omits the value. `ConfigManager.set_custom_header()` applies the check
-  before it writes the file.
+  before it writes the file. A header value passed to
+  `MixpanelAPIClient.request(headers=...)` gets the same check.
 - Where the library wraps an `httpx` error (API requests, the export stream,
   pagination, the shortlink fetch, the lookup-table calls, and the `mp login`
   region probe), a request that `httpx` refuses before it sends it gives the
@@ -69,10 +70,14 @@ may include API changes.
   values of the request's `Authorization` and custom headers are masked as
   `[REDACTED]`, also in the escaped form that `repr` gives them. A value
   shorter than 8 characters is masked only where it stands alone as a word.
-  The original exception is not chained when it, or an exception in its
-  cause chain, quotes one of these values.
-- Validation errors for accounts and for `tokens.json` no longer include the
-  input value.
+  A custom value under a header name that the library also sets, such as
+  `User-Agent`, is masked too. The original exception is not chained when
+  it, or an exception in its cause chain, quotes one of these values.
+- Validation errors for accounts, for a `Session` built from a raw account
+  dict, and for `tokens.json` no longer include the input value. The help
+  text for `Account` now shows a `TypeAdapter` with
+  `hide_input_in_errors=True`, because a plain `TypeAdapter(Account)` shows
+  the input value in its errors.
 
 ### Fixed
 

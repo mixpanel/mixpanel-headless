@@ -355,9 +355,17 @@ Account = Annotated[
 ]
 """Discriminated union over the three account variants.
 
-Use ``pydantic.TypeAdapter(Account)`` to construct an account from a raw
-dict; Pydantic dispatches by the ``type`` field. The runtime types remain
-the concrete variant classes (``ServiceAccount`` etc.).
+Construct an account from a raw dict with a ``TypeAdapter`` that hides the
+input in its errors; Pydantic dispatches by the ``type`` field:
+
+    ```python
+    adapter = TypeAdapter(Account, config=ConfigDict(hide_input_in_errors=True))
+    account = adapter.validate_python(raw)
+    ```
+
+A plain ``TypeAdapter(Account)`` shows the input value in a validation
+error, and that value can be a secret. The runtime types remain the concrete
+variant classes (``ServiceAccount`` etc.).
 """
 
 

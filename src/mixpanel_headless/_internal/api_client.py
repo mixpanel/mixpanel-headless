@@ -1742,13 +1742,18 @@ class MixpanelAPIClient:
             url: Full URL to request.
             params: Optional query parameters.
             json_body: Optional JSON request body.
-            headers: Optional additional headers (Authorization is added automatically).
+            headers: Optional additional headers (Authorization is added
+                automatically). Each value is stripped and checked like a
+                custom header value.
             timeout: Optional request timeout in seconds.
 
         Returns:
             Parsed JSON response.
 
         Raises:
+            ConfigError: A value in ``headers`` is only whitespace, or it
+                holds a control character or a non-ASCII character. The
+                message names the header and never contains the value.
             AuthenticationError: Invalid credentials (401).
             RateLimitError: Rate limit exceeded (429), when the retries run out
                 or at once when ``Retry-After`` is longer than 60 seconds.
@@ -1769,7 +1774,10 @@ class MixpanelAPIClient:
         """
         request_headers = {"Authorization": self._get_auth_header()}
         if headers:
-            request_headers.update(headers)
+            for name, value in headers.items():
+                request_headers[name] = normalize_header_value_or_config_error(
+                    value, label=f"The value of header {name!r}"
+                )
 
         return self._execute_with_retry(
             method,
