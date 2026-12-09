@@ -24,6 +24,7 @@ from mixpanel_headless._internal.auth.account import (
     Region,
     TokenResolver,
 )
+from mixpanel_headless._internal.auth.credential_text import normalize_credential
 from mixpanel_headless._internal.auth.storage import account_dir
 from mixpanel_headless._internal.auth.token import OAuthTokens, token_payload_bytes
 from mixpanel_headless._internal.io_utils import (
@@ -252,7 +253,9 @@ class OnDiskTokenResolver(TokenResolver):
 
         Raises:
             OAuthError: If ``token_env`` is set but the env var is unset
-                or empty.
+                or empty, or holds whitespace, a control character, or a
+                non-ASCII character after its edges are stripped. The
+                message never contains the value.
         """
         if account.token is not None:
             return account.token.get_secret_value()
@@ -277,7 +280,16 @@ class OnDiskTokenResolver(TokenResolver):
                 code="OAUTH_TOKEN_ERROR",
                 details={"account_name": account.name, "env_var": env_name},
             )
-        return value
+        try:
+            return normalize_credential(
+                value, label=f"Env var `{env_name}`", header_safe=True
+            )
+        except ValueError as exc:
+            raise OAuthError(
+                f"OAuth account '{account.name}': {exc}.",
+                code="OAUTH_TOKEN_ERROR",
+                details={"account_name": account.name, "env_var": env_name},
+            ) from None
 
 
 __all__ = [

@@ -36,6 +36,10 @@ from mixpanel_headless._internal.auth.account import (
     ServiceAccount,
     TokenResolver,
 )
+from mixpanel_headless._internal.auth.credential_text import (
+    bearer_header_value,
+    normalize_header_value_or_config_error,
+)
 from mixpanel_headless._internal.auth.session import (
     Project,
     Session,
@@ -51,6 +55,7 @@ from mixpanel_headless._internal.me import (
     WorkspaceView,
     select_workspace_id,
 )
+from mixpanel_headless._internal.redaction import safe_transport_error
 from mixpanel_headless._internal.report_links import web_host
 from mixpanel_headless._internal.response_validation import validate_response_models
 from mixpanel_headless.exceptions import (
@@ -1037,12 +1042,18 @@ class MixpanelAPIClient:
         up without rebuilding the API client. Service accounts return the
         cached ``Basic ...`` header since Basic Auth has no freshness concern.
 
+        A resolved bearer is stripped and checked again here, so a token
+        that holds whitespace or a control character never reaches the HTTP
+        stack, which would quote it in its error.
+
         Returns:
             Authorization header value appropriate for the auth method.
 
         Raises:
             OAuthError: An OAuth account's token cannot be re-resolved
-                (e.g. on-disk tokens deleted or refresh failed).
+                (e.g. on-disk tokens deleted or refresh failed), or the
+                token is blank or holds a character that is not legal in
+                the header. The message never contains the token.
         """
         account = self._session.account
         if isinstance(account, ServiceAccount):
@@ -1050,10 +1061,10 @@ class MixpanelAPIClient:
             return self._cached_basic_header
         if isinstance(account, OAuthBrowserAccount):
             token = self._token_resolver.get_browser_token(account.name, account.region)
-            return f"Bearer {token}"
+            return bearer_header_value(token, account_name=account.name)
         if isinstance(account, OAuthTokenAccount):
             token = self._token_resolver.get_static_token(account)
-            return f"Bearer {token}"
+            return bearer_header_value(token, account_name=account.name)
         raise TypeError(  # pragma: no cover — Literal exhaustiveness
             f"Unknown Account variant: {type(account).__name__}"
         )
@@ -1155,19 +1166,34 @@ class MixpanelAPIClient:
         4. ``extra`` — typically ``{"Authorization": auth_header}`` plus any
            per-call ``Accept-Encoding`` etc. supplied by the caller.
 
+        The custom header values of layers 2 and 3 are stripped and checked
+        here for every request. A value with a control character would make
+        the HTTP stack refuse the request with an error that quotes it.
+
         Args:
             extra: Per-call headers (e.g., Authorization). May be empty.
 
         Returns:
             New dict with all layers merged in precedence order.
+
+        Raises:
+            ConfigError: A custom header value is only whitespace, or it
+                holds a control character or a non-ASCII character. The
+                message names the variable or the header and never
+                contains the value.
         """
         headers: dict[str, str] = {"User-Agent": get_user_agent()}
         custom_name = os.environ.get("MP_CUSTOM_HEADER_NAME")
         custom_value = os.environ.get("MP_CUSTOM_HEADER_VALUE")
         if custom_name and custom_value:
-            headers[custom_name] = custom_value
+            headers[custom_name] = normalize_header_value_or_config_error(
+                custom_value, label="MP_CUSTOM_HEADER_VALUE"
+            )
         if self._session is not None:
-            headers.update(self._session.headers)
+            for name, value in self._session.headers.items():
+                headers[name] = normalize_header_value_or_config_error(
+                    value, label=f"The value of custom header {name!r}"
+                )
         headers.update(extra)
         return headers
 
@@ -1550,16 +1576,17 @@ class MixpanelAPIClient:
                 )
 
             except httpx.HTTPError as e:
+                safe = safe_transport_error(e, request_headers)
                 raise MixpanelHeadlessError(
-                    f"HTTP error: {e}",
+                    f"HTTP error: {safe.text}",
                     code="HTTP_ERROR",
                     details={
-                        "error": str(e),
+                        "error": safe.text,
                         "request_method": method,
                         "request_url": url,
                         "request_params": params,
                     },
-                ) from e
+                ) from safe.cause
 
         # Should not reach here, but satisfy type checker
         raise RateLimitError(
@@ -1715,13 +1742,18 @@ class MixpanelAPIClient:
             url: Full URL to request.
             params: Optional query parameters.
             json_body: Optional JSON request body.
-            headers: Optional additional headers (Authorization is added automatically).
+            headers: Optional additional headers (Authorization is added
+                automatically). Each value is stripped and checked like a
+                custom header value.
             timeout: Optional request timeout in seconds.
 
         Returns:
             Parsed JSON response.
 
         Raises:
+            ConfigError: A value in ``headers`` is only whitespace, or it
+                holds a control character or a non-ASCII character. The
+                message names the header and never contains the value.
             AuthenticationError: Invalid credentials (401).
             RateLimitError: Rate limit exceeded (429), when the retries run out
                 or at once when ``Retry-After`` is longer than 60 seconds.
@@ -1742,7 +1774,10 @@ class MixpanelAPIClient:
         """
         request_headers = {"Authorization": self._get_auth_header()}
         if headers:
-            request_headers.update(headers)
+            for name, value in headers.items():
+                request_headers[name] = normalize_header_value_or_config_error(
+                    value, label=f"The value of header {name!r}"
+                )
 
         return self._execute_with_retry(
             method,
@@ -2149,16 +2184,17 @@ class MixpanelAPIClient:
                 return response.status_code, result
 
             except httpx.HTTPError as e:
+                safe = safe_transport_error(e, headers)
                 raise MixpanelHeadlessError(
-                    f"HTTP error: {e}",
+                    f"HTTP error: {safe.text}",
                     code="HTTP_ERROR",
                     details={
-                        "error": str(e),
+                        "error": safe.text,
                         "request_method": method,
                         "request_url": url,
                         "request_params": request_params,
                     },
-                ) from e
+                ) from safe.cause
 
         # Should not reach here, but satisfy type checker
         raise RateLimitError(
@@ -2885,11 +2921,12 @@ class MixpanelAPIClient:
             except httpx.HTTPError as e:
                 # Network/connection errors - retry if attempts remain
                 if attempt >= self._max_retries:
+                    safe = safe_transport_error(e, headers)
                     raise MixpanelHeadlessError(
-                        f"HTTP error during export: {e}",
+                        f"HTTP error during export: {safe.text}",
                         code="HTTP_ERROR",
-                        details={"error": str(e)},
-                    ) from e
+                        details={"error": safe.text},
+                    ) from safe.cause
                 time.sleep(self._calculate_backoff(attempt))
 
     def export_profiles(
@@ -5741,15 +5778,16 @@ class MixpanelAPIClient:
                     timeout=DEFAULT_APP_TIMEOUT_S,
                 )
             except httpx.HTTPError as e:
+                safe = safe_transport_error(e, headers)
                 raise MixpanelHeadlessError(
-                    f"HTTP error: {e}",
+                    f"HTTP error: {safe.text}",
                     code="HTTP_ERROR",
                     details={
-                        "error": str(e),
+                        "error": safe.text,
                         "request_method": "GET",
                         "request_url": url,
                     },
-                ) from e
+                ) from safe.cause
             if response.status_code != 429:
                 return response
             retry_after = self._parse_retry_after(response)
@@ -9124,15 +9162,27 @@ class MixpanelAPIClient:
         """
         path = self.maybe_scoped_path("data-definitions/lookup-tables/")
         url = self._build_url("app", path)
-        auth_header = self._get_auth_header()
+        headers = self._request_headers({"Authorization": self._get_auth_header()})
         client = self._ensure_client()
-        response = client.request(
-            "POST",
-            url,
-            data=form_data,
-            headers=self._request_headers({"Authorization": auth_header}),
-            timeout=self._default_timeout(url),
-        )
+        try:
+            response = client.request(
+                "POST",
+                url,
+                data=form_data,
+                headers=headers,
+                timeout=self._default_timeout(url),
+            )
+        except httpx.HTTPError as e:
+            safe = safe_transport_error(e, headers)
+            raise MixpanelHeadlessError(
+                f"HTTP error: {safe.text}",
+                code="HTTP_ERROR",
+                details={
+                    "error": safe.text,
+                    "request_method": "POST",
+                    "request_url": url,
+                },
+            ) from safe.cause
         if response.status_code >= 400:
             self._handle_response(
                 response,
@@ -9320,7 +9370,7 @@ class MixpanelAPIClient:
         """
         path = self.maybe_scoped_path("data-definitions/lookup-tables/download/")
         url = self._build_url("app", path)
-        auth_header = self._get_auth_header()
+        headers = self._request_headers({"Authorization": self._get_auth_header()})
         client = self._ensure_client()
         params: dict[str, str] = {
             "data-group-id": str(data_group_id),
@@ -9329,13 +9379,26 @@ class MixpanelAPIClient:
             params["file-name"] = file_name
         if limit is not None:
             params["limit"] = str(limit)
-        response = client.request(
-            "GET",
-            url,
-            params=params,
-            headers=self._request_headers({"Authorization": auth_header}),
-            timeout=self._default_timeout(url),
-        )
+        try:
+            response = client.request(
+                "GET",
+                url,
+                params=params,
+                headers=headers,
+                timeout=self._default_timeout(url),
+            )
+        except httpx.HTTPError as e:
+            safe = safe_transport_error(e, headers)
+            raise MixpanelHeadlessError(
+                f"HTTP error: {safe.text}",
+                code="HTTP_ERROR",
+                details={
+                    "error": safe.text,
+                    "request_method": "GET",
+                    "request_url": url,
+                    "request_params": params,
+                },
+            ) from safe.cause
         if response.status_code >= 400:
             # Delegate error handling
             self._handle_response(

@@ -127,9 +127,14 @@ class Session(BaseModel):
 
     Workspace is optional: a session with ``workspace=None`` lazy-resolves
     on the first workspace-scoped API call (per FR-025).
+
+    A validation error omits the input value, so a malformed secret in a raw
+    account dict is never shown by ``str(ValidationError)``.
     """
 
-    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
+    model_config = ConfigDict(
+        frozen=True, arbitrary_types_allowed=True, hide_input_in_errors=True
+    )
 
     account: Account
     """Resolved account (one of the three discriminated variants)."""

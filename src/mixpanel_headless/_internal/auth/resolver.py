@@ -35,6 +35,9 @@ from mixpanel_headless._internal.auth.account import (
     Region,
     ServiceAccount,
 )
+from mixpanel_headless._internal.auth.credential_text import (
+    normalize_credential_or_config_error,
+)
 from mixpanel_headless._internal.auth.session import (
     Project,
     Session,
@@ -85,6 +88,11 @@ def _env_account_from_service_quad() -> Account | None:
     Returns:
         A synthesized ``ServiceAccount``, or ``None`` if any quad member
         is missing or invalid.
+
+    Raises:
+        ConfigError: ``MP_SECRET`` is only whitespace, or holds a control
+            or non-printable character after its edges are stripped. The
+            message never contains the secret.
     """
     username = os.environ.get("MP_USERNAME")
     secret = os.environ.get("MP_SECRET")
@@ -92,6 +100,12 @@ def _env_account_from_service_quad() -> Account | None:
     region = _env_region()
     if not username or not secret or not project or region is None:
         return None
+    # A value that the account model would reject must stop here with a
+    # message that names the variable. A silent ``None`` would send the
+    # resolver on to a different account.
+    secret = normalize_credential_or_config_error(
+        secret, label="MP_SECRET", header_safe=False
+    )
     try:
         return ServiceAccount(
             name="env-service-account",
@@ -112,12 +126,23 @@ def _env_account_from_oauth_token() -> Account | None:
     Returns:
         A synthesized ``OAuthTokenAccount``, or ``None`` if any required
         env var is missing or invalid.
+
+    Raises:
+        ConfigError: ``MP_OAUTH_TOKEN`` is only whitespace, or holds
+            whitespace, a control character, or a non-ASCII character
+            after its edges are stripped. The message never contains the
+            token.
     """
     token = os.environ.get("MP_OAUTH_TOKEN")
     project = os.environ.get("MP_PROJECT_ID")
     region = _env_region()
     if not token or not project or region is None:
         return None
+    # See ``_env_account_from_service_quad``: a bad value is an error, not
+    # a reason to resolve a different account.
+    token = normalize_credential_or_config_error(
+        token, label="MP_OAUTH_TOKEN", header_safe=True
+    )
     try:
         return OAuthTokenAccount(
             name="env-oauth-token",

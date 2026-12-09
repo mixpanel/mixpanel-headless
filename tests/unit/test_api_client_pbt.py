@@ -57,17 +57,14 @@ usernames = st.text(
     max_size=100,
 ).filter(lambda s: s.strip())
 
-# Strategy for secrets (can contain any printable characters including colons)
-# Exclude null bytes for HTTP header compatibility
-# Exclude surrogates (Cs category) which can't be encoded to UTF-8
+# Strategy for secrets: printable characters, including colons and non-ASCII
+# letters. Whitespace and control characters are stripped or rejected when a
+# ServiceAccount is built, so they are not generated here.
 secrets = st.text(
-    alphabet=st.characters(
-        exclude_characters="\x00",
-        exclude_categories=("Cs",),  # type: ignore[arg-type]  # Cs is valid Unicode category
-    ),
+    alphabet=st.characters(categories=("L", "M", "N", "P", "S")),
     min_size=1,
     max_size=100,
-).filter(lambda s: s.strip())
+)
 
 # Strategy for project IDs
 # Exclude surrogates (Cs category) which can't be encoded to UTF-8

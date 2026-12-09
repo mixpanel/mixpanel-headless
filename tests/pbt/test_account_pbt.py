@@ -26,6 +26,13 @@ _NAME_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789
 account_names = st.text(alphabet=_NAME_ALPHABET, min_size=1, max_size=64)
 regions: st.SearchStrategy[Region] = st.sampled_from(["us", "eu", "in"])
 non_empty_text = st.text(min_size=1, max_size=128)
+# Credentials are visible ASCII: whitespace and control characters are
+# stripped or rejected at construction.
+credential_text = st.text(
+    alphabet=st.characters(min_codepoint=0x21, max_codepoint=0x7E),
+    min_size=1,
+    max_size=128,
+)
 env_var_names = st.from_regex(r"^[A-Z][A-Z0-9_]{0,32}$", fullmatch=True)
 
 
@@ -43,7 +50,7 @@ def service_accounts(draw: st.DrawFn) -> ServiceAccount:
         name=draw(account_names),
         region=draw(regions),
         username=draw(non_empty_text),
-        secret=SecretStr(draw(non_empty_text)),
+        secret=SecretStr(draw(credential_text)),
     )
 
 
@@ -75,7 +82,7 @@ def oauth_token_accounts(draw: st.DrawFn) -> OAuthTokenAccount:
         return OAuthTokenAccount(
             name=draw(account_names),
             region=draw(regions),
-            token=SecretStr(draw(non_empty_text)),
+            token=SecretStr(draw(credential_text)),
         )
     return OAuthTokenAccount(
         name=draw(account_names),
@@ -90,6 +97,40 @@ accounts: st.SearchStrategy[Account] = st.one_of(
 
 
 _adapter: TypeAdapter[Account] = TypeAdapter(Account)
+
+
+_edge_whitespace = st.text(alphabet=" \t\r\n", max_size=4)
+
+
+@given(account_names, regions, credential_text, _edge_whitespace, _edge_whitespace)
+def test_token_edge_whitespace_is_stripped(
+    name: str, region: Region, token: str, leading: str, trailing: str
+) -> None:
+    """Whitespace around a token never survives construction."""
+    account = OAuthTokenAccount(
+        name=name, region=region, token=SecretStr(f"{leading}{token}{trailing}")
+    )
+    assert account.token is not None
+    assert account.token.get_secret_value() == token
+
+
+@given(
+    account_names,
+    regions,
+    credential_text,
+    credential_text,
+    st.sampled_from([" ", "\t", "\n", "\r", "\x00", "\x1b", "\x7f", "\u00e9"]),
+)
+def test_token_with_embedded_bad_character_rejected_without_value(
+    name: str, region: Region, head: str, tail: str, bad: str
+) -> None:
+    """A token with an interior bad character fails and the error omits it."""
+    # The prefix keeps a short token such as "a c" from matching the fixed
+    # error text by accident ("a control character").
+    token = f"credential-under-test:{head}{bad}{tail}"
+    with pytest.raises(ValidationError) as exc_info:
+        OAuthTokenAccount(name=name, region=region, token=SecretStr(token))
+    assert token not in str(exc_info.value)
 
 
 @given(accounts)
@@ -123,7 +164,7 @@ def test_oauth_token_account_neither_rejected(name: str, region: Region) -> None
         OAuthTokenAccount(name=name, region=region)
 
 
-@given(account_names, regions, non_empty_text, env_var_names)
+@given(account_names, regions, credential_text, env_var_names)
 def test_oauth_token_account_both_rejected(
     name: str, region: Region, secret: str, env: str
 ) -> None:
