@@ -35,12 +35,5 @@ EOF
   exit 2
 fi
 
-# Approve the command
-cat <<'EOF'
-{
-  "hookSpecificOutput": {
-    "permissionDecision": "allow"
-  }
-}
-EOF
+# Command passed the checks. Emit nothing so the normal permission flow applies.
 exit 0
