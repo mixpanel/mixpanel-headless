@@ -260,12 +260,12 @@ plugin-check-version:
 # pre-approve only look-ups, so a user approves each analysis command. The eval
 # child has no user to ask, and it ignores skill allowed-tools (only
 # --allow-tools grants). So this list stands for a user who allowed the plugin
-# environment's `python` and `mp` and file writes. The child has no plugin
-# venv, because ${CLAUDE_PLUGIN_DATA} is a new empty folder per run and
-# cannot be named here. So the list grants the venv by wildcard path and the
-# skills' read-only look-up fallback to an `mp` on PATH (the same three exact
-# grants the skills carry), plus the read-only Grep and Glob
-# that the harness gates. --allow-tools takes a list, so
+# environment's `python` and `mp`, `mp help` look-ups, and file writes. The
+# child has no plugin venv, because ${CLAUDE_PLUGIN_DATA} is a new empty
+# folder per run and cannot be named here. So the list grants the venv by
+# wildcard path and the look-ups of an `mp` on PATH (the skills carry the two
+# exact grants; `Bash(mp help *)` stands for a user's allow rule), plus the
+# read-only Grep and Glob that the harness gates. --allow-tools takes a list, so
 # --no-publish ends it before the caller's args. --no-publish keeps the report
 # on this machine; --trust-plugin answers the first-run prompt for this repo's plugin.
 # Run the offline plugin eval suite (costs model calls; not part of `check`)

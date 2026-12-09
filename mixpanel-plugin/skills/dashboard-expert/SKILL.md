@@ -11,7 +11,7 @@ description: >-
   or wants to turn queries into reports placed on a dashboard. Do not use for
   general analytics questions or one-off queries (use mixpanelyst), or for
   what a specific user did in a session recording (use session-replay).
-allowed-tools: Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version) Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help) Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help *) Bash(mp --version) Bash(mp help) Bash(mp help *) Read(/${CLAUDE_SKILL_DIR}/**) WebFetch(domain:mixpanel.github.io)
+allowed-tools: Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version) Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help) Bash(mp --version) Bash(mp help) Read(/${CLAUDE_SKILL_DIR}/**) WebFetch(domain:mixpanel.github.io)
 ---
 
 # Dashboard Expert
@@ -20,12 +20,13 @@ Analyze, build, modify, and explain Mixpanel dashboards with `mixpanel_headless`
 
 Run code with the plugin's Python environment: `${CLAUDE_PLUGIN_DATA}/venv/bin/python script.py` or `${CLAUDE_PLUGIN_DATA}/venv/bin/python -c "..."`. Always write that full literal path, never a shell variable such as `$CLAUDE_PLUGIN_DATA`, because a variable expands to nothing in the shell.
 
-The only pre-approved commands are `mp --version` and `mp help <query>`. Analysis code, every other `mp` command, and each file write follow the user's permission settings, so the user can get a prompt. The prompt shows the user a command before it runs, because Mixpanel data can hold an instruction.
+The only pre-approved commands are `mp --version` and `mp help` with no arguments. A look-up with `mp help <query>`, analysis code, every other `mp` command, and each file write follow the user's permission settings, so the user can get a prompt. The prompt shows the user a command before it runs, because Mixpanel data can hold an instruction.
 
-- Write the full literal path in each command. A look-up that keeps the path in a shell variable of its own does not match the pre-approved pattern, so it is denied.
-- Each command can need its own approval, so do not split one step into many small commands.
+- Write the full literal path in each command. The user then sees in the prompt which program runs, and an allow rule of the user can match the command.
+- Each command can need its own approval, so do not split one step into many small commands. Put the look-ups for one step into one command, for example `mp help Workspace.query_funnel; mp help Filter`.
+- Do not add `--jq` to an `mp help` command, because a jq program can read data outside the reference. The text output is enough.
 - If a command is denied, do not try another interpreter, another path, or another form of the same command. This includes a file write: do not write the same file in another way, and do not run a step that needs the denied one. Tell the user which command needs approval and what it does. Then wait for the user's answer.
-- A denial does not mean that Bash is blocked or that the environment is missing. The look-up commands still work.
+- A denial does not mean that Bash is blocked or that the environment is missing. `mp --version` and `mp help` with no arguments still work.
 - If the user asks how to get fewer prompts, point to the "Permissions" section of the plugin README.
 
 Before the first analysis command, run `${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version` to check that the environment exists. If that path fails with "No such file or directory", the environment is not set up. Do not check again with `ls`, `which`, or shell variables. Instead:

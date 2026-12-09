@@ -458,14 +458,13 @@ class TestAllowedToolsViolations:
         value = (
             "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version) "
             "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help) "
-            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help *) "
             "Read(/${CLAUDE_SKILL_DIR}/**) WebFetch(domain:mixpanel.github.io)"
         )
         assert allowed_tools_violations(SAMPLE, value) == []
 
     def test_read_only_mp_grants_pass(self) -> None:
-        """The three exact read-only ``mp`` grants for the look-up fallback pass."""
-        value = "Bash(mp --version) Bash(mp help) Bash(mp help *)"
+        """The two exact read-only ``mp`` grants for an ``mp`` on ``PATH`` pass."""
+        value = "Bash(mp --version) Bash(mp help)"
         assert allowed_tools_violations(SAMPLE, value) == []
 
     def test_own_script_grants_pass(self) -> None:
@@ -484,6 +483,8 @@ class TestAllowedToolsViolations:
             "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python -c *)",
             "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp *)",
             "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp query *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help Filter)",
             "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version *)",
             "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python other.py *)",
             "Bash",
@@ -518,6 +519,7 @@ class TestAllowedToolsViolations:
             "Bash(mp:*)",
             "Bash(mp)",
             "Bash(mp query *)",
+            "Bash(mp help *)",
             "Bash(mp help:*)",
             "Bash(mp --version *)",
             "Bash(mp help  x)",
@@ -536,6 +538,29 @@ class TestAllowedToolsViolations:
         found = allowed_tools_violations(SAMPLE, value)
         assert len(found) == 1
         assert entry in found[0]
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "Bash(mp help *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp  help  Workspace.query)",
+        ],
+    )
+    def test_help_grants_with_arguments_name_the_reason(self, entry: str) -> None:
+        """A grant that gives ``mp help`` arguments is reported with the reason.
+
+        ``mp help`` accepts ``--jq``, and a jq program can print environment
+        variables and read local JSON files.
+
+        Args:
+            entry: One ``allowed-tools`` entry.
+        """
+        value = f"Bash(mp help) {entry} WebFetch(domain:mixpanel.github.io)"
+        found = allowed_tools_violations(SAMPLE, value)
+        assert len(found) == 1
+        assert entry in found[0]
+        assert "--jq" in found[0]
 
     @pytest.mark.parametrize(
         "entry",
@@ -658,18 +683,18 @@ def _skill_with_section(rules: tuple[str, ...]) -> str:
 
 
 class TestIsAnalysisSkill:
-    """``is_analysis_skill`` finds the API look-up grant of the plugin environment."""
+    """``is_analysis_skill`` finds the reference grant of the plugin environment."""
 
     @pytest.mark.parametrize(
         "value",
         [
-            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help *) Bash(mp help *)",
-            "Bash(mp help) Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help *)",
-            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp  help  *)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help) Bash(mp help)",
+            "Bash(mp help) Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp  help)",
         ],
     )
     def test_look_up_grant_counts(self, value: str) -> None:
-        """A skill that looks up the API with the environment's ``mp`` writes analysis code.
+        """A skill that reads the reference with the environment's ``mp`` writes analysis code.
 
         Args:
             value: An ``allowed-tools`` value.
@@ -679,10 +704,11 @@ class TestIsAnalysisSkill:
     @pytest.mark.parametrize(
         "value",
         [
-            "Bash(mp --version) Bash(mp help) Bash(mp help *)",
+            "Bash(mp --version) Bash(mp help)",
             "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/python "
             "${CLAUDE_PLUGIN_ROOT}/skills/auth/scripts/auth_manager.py *)",
             "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version)",
+            "Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help *)",
             "",
         ],
     )
@@ -708,6 +734,11 @@ class TestInjectionGrantViolations:
         )
         assert injection_grant_violations(SAMPLE, text) == []
 
+    def test_redirection_sign_inside_quotes_is_text(self) -> None:
+        """A ``>`` or ``<`` inside a quoted message is not a redirection."""
+        text = '!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help || echo "needs version >= 0.4.0 <setup>"`\n'
+        assert injection_grant_violations(SAMPLE, text) == []
+
     @pytest.mark.parametrize(
         "line",
         [
@@ -717,6 +748,16 @@ class TestInjectionGrantViolations:
             "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help | head -5`",
             "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version; cat notes.txt`",
             "!`ls`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help Filter`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help Filter -f json --jq env`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version -v`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help || echo unavailable > /tmp/lookup-note`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help | grep Workspace > /tmp/out`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help | grep Workspace >> /tmp/out`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help | grep -f - < /tmp/patterns`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version > /tmp/version`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help 2> /tmp/errors`",
+            "!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help |`",
         ],
     )
     def test_other_commands_flagged(self, line: str) -> None:

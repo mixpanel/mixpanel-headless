@@ -1039,20 +1039,18 @@ def version_floor_violations(
 # The interpreter, every other ``mp`` command, and file writes follow the
 # user's permission settings, because Mixpanel data can hold an instruction.
 
-READ_ONLY_MP_GRANTS = frozenset(
-    {"Bash(mp --version)", "Bash(mp help)", "Bash(mp help *)"}
-)
-"""The only bare-``mp`` grants allowed: the read-only look-up fallback.
+READ_ONLY_MP_GRANTS = frozenset({"Bash(mp --version)", "Bash(mp help)"})
+"""The only bare-``mp`` grants allowed: the version and the reference overview.
 
-They let a skill check an ``mp`` on ``PATH`` and read its help before setup
-builds the plugin venv. Matched exactly, without the ``:*`` normalization.
+They let a skill check an ``mp`` on ``PATH`` before setup builds the plugin
+venv. Matched exactly, without the ``:*`` normalization.
 """
 
 VENV_MP = "${CLAUDE_PLUGIN_DATA}/venv/bin/mp"
 """The plugin environment's ``mp``, as skill text writes it."""
 
-API_LOOKUP_GRANT = f"Bash({VENV_MP} help *)"
-"""Grant for an API look-up with the plugin environment's ``mp``.
+OVERVIEW_GRANT = f"Bash({VENV_MP} help)"
+"""Grant for the reference overview with the plugin environment's ``mp``.
 
 Only the analysis skills carry it, so it identifies them.
 """
@@ -1060,13 +1058,16 @@ Only the analysis skills carry it, so it identifies them.
 LOOKUP_GRANTS = READ_ONLY_MP_GRANTS | frozenset(
     {
         f"Bash({VENV_MP} --version)",
-        f"Bash({VENV_MP} help)",
-        API_LOOKUP_GRANT,
+        OVERVIEW_GRANT,
         "Read(/${CLAUDE_SKILL_DIR}/**)",
         "WebFetch(domain:mixpanel.github.io)",
     }
 )
-"""Read-only grants: the version, the built-in reference, the skill's files, the docs site.
+"""Read-only grants: the version, the reference overview, the skill's files, the docs site.
+
+No grant gives ``mp help`` an argument. ``mp help`` accepts ``--jq``, and a jq
+program can print environment variables and read local JSON files, so a
+look-up with arguments is not safe for credentials. The user approves it.
 
 ``Read(/${CLAUDE_SKILL_DIR}/**)`` needs the leading slash, so that it expands
 to ``//absolute/path/**``. Claude Code does not read the form without the
@@ -1087,6 +1088,9 @@ _BARE_GRANT = re.compile(r"^Bash\(\s*(?:mp|python3?)(?=[\s:)])")
 
 _UV_GRANT = re.compile(r"^Bash\(\s*uv(?=[\s:)])")
 """A ``Bash(...)`` grant whose command is ``uv``, for example ``Bash(uv run *)``."""
+
+_HELP_ARGS_GRANT = re.compile(r"^Bash\(\s*(?:\S*/)?mp help\s+\S")
+"""A ``Bash(...)`` grant that gives ``mp help`` an argument, for example ``Bash(mp help *)``."""
 
 
 def _split_tools(value: str) -> list[str]:
@@ -1123,10 +1127,10 @@ def allowed_tools_violations(path: Path, value: str) -> list[str]:
     An entry passes only when it is one of ``LOOKUP_GRANTS`` or
     ``OWN_SCRIPT_GRANTS``, matched exactly after runs of spaces collapse.
     Every other entry is rejected: an interpreter, a general ``mp`` command,
-    ``uv``, a bare ``Read``, ``Write``, ``Edit``, or ``Bash``, and a fetch from
-    another site. Mixpanel data can hold an instruction, so the user
-    approves each command that runs code, changes a Mixpanel object, or
-    writes a file.
+    ``mp help`` with an argument, ``uv``, a bare ``Read``, ``Write``, ``Edit``, or
+    ``Bash``, and a fetch from another site. Mixpanel data can hold an
+    instruction, so the user approves each command that runs code, reads a
+    credential, changes a Mixpanel object, or writes a file.
 
     Args:
         path: The ``SKILL.md`` file (for the message).
@@ -1137,7 +1141,7 @@ def allowed_tools_violations(path: Path, value: str) -> list[str]:
 
     Example:
         ```python
-        allowed_tools_violations(Path("SKILL.md"), "Bash(mp help *) Bash(mp *)")
+        allowed_tools_violations(Path("SKILL.md"), "Bash(mp help) Bash(mp *)")
         # ["SKILL.md:1: allowed-tools grants 'Bash(mp *)'; ..."]
         ```
     """
@@ -1151,10 +1155,16 @@ def allowed_tools_violations(path: Path, value: str) -> list[str]:
                 "uv run runs any command of the user's project, so it is not "
                 "pre-approved"
             )
+        elif _HELP_ARGS_GRANT.match(normal):
+            reason = (
+                "mp help accepts --jq, which can print environment variables "
+                "and read local JSON files, so a look-up with arguments is "
+                "not pre-approved"
+            )
         elif _BARE_GRANT.match(normal):
             reason = (
                 "a bare mp or python is whatever is on PATH; the only bare "
-                "grants are Bash(mp --version), Bash(mp help), Bash(mp help *)"
+                "grants are Bash(mp --version) and Bash(mp help)"
             )
         else:
             reason = (
@@ -1279,6 +1289,45 @@ def _shell_segments(command: str) -> list[str]:
     return segments
 
 
+def _command_tokens(segment: str) -> list[str]:
+    """Split a segment into tokens, without its redirects to a stream.
+
+    Quoted text becomes a run of ``_`` in one token, so a ``>`` or ``<`` inside
+    quotes is text. A ``>`` or ``<`` that stays in a token is a redirection to
+    or from a file.
+
+    Args:
+        segment: One segment of a ``!`` line.
+
+    Returns:
+        The tokens, without redirects such as ``2>&1`` and ``2>/dev/null``.
+    """
+    chars: list[str] = []
+    quote = ""
+    for ch in segment:
+        if quote:
+            quote = "" if ch == quote else quote
+            chars.append("_")
+        elif ch in "\"'":
+            quote = ch
+            chars.append("_")
+        else:
+            chars.append(ch)
+    return [token for token in "".join(chars).split() if not _REDIRECT.match(token)]
+
+
+def _redirects_to_file(tokens: list[str]) -> bool:
+    """Tell whether a token redirects to or from a file.
+
+    Args:
+        tokens: The result of ``_command_tokens``.
+
+    Returns:
+        ``True`` when a token holds an unquoted ``>`` or ``<``.
+    """
+    return any(">" in token or "<" in token for token in tokens)
+
+
 def _is_look_up(segment: str) -> bool:
     """Tell whether a segment is a pre-approved look-up of the plugin environment.
 
@@ -1286,15 +1335,28 @@ def _is_look_up(segment: str) -> bool:
         segment: One segment of a ``!`` line.
 
     Returns:
-        ``True`` for the environment's ``mp --version`` or ``mp help ...`` with
-        no redirect other than to a stream or to ``/dev/null``.
+        ``True`` for the environment's ``mp --version`` or ``mp help``, with no
+        argument and no redirect other than to a stream or to ``/dev/null``.
     """
-    tokens = [token for token in segment.split() if not _REDIRECT.match(token)]
-    if len(tokens) < 2 or tokens[0] != VENV_MP:
-        return False
-    if any(">" in token or "<" in token for token in tokens):
-        return False
-    return tokens[1] == "help" or tokens[1:] == ["--version"]
+    return _command_tokens(segment) in ([VENV_MP, "--version"], [VENV_MP, "help"])
+
+
+def _is_filter(segment: str) -> bool:
+    """Tell whether a segment is a ``grep`` or an ``echo`` that writes no file.
+
+    Args:
+        segment: One segment of a ``!`` line after the look-up.
+
+    Returns:
+        ``True`` when the segment starts with ``grep`` or ``echo`` and has no
+        redirection to or from a file.
+    """
+    tokens = _command_tokens(segment)
+    return (
+        bool(tokens)
+        and tokens[0] in _INJECTION_FILTERS
+        and not _redirects_to_file(tokens)
+    )
 
 
 def injection_grant_violations(path: Path, text: str) -> list[str]:
@@ -1302,9 +1364,10 @@ def injection_grant_violations(path: Path, text: str) -> list[str]:
 
     Claude Code checks a ``!`` line against the grants of the skill and
     aborts the skill on a denial. The first segment must be the plugin
-    environment's ``mp --version`` or ``mp help``. Each later segment must
-    start with ``grep`` or ``echo``, which Claude Code runs as read-only
-    commands.
+    environment's ``mp --version`` or ``mp help`` with no argument. Each later
+    segment must start with ``grep`` or ``echo``, which Claude Code runs as
+    read-only commands. No segment may redirect to or from a file, because a
+    file write needs approval.
 
     Args:
         path: The markdown file.
@@ -1318,8 +1381,7 @@ def injection_grant_violations(path: Path, text: str) -> list[str]:
         for match in _INJECTION.finditer(line):
             command = match.group("cmd")
             first, *others = _shell_segments(command)
-            heads = [seg.split()[0] if seg.split() else "" for seg in others]
-            if _is_look_up(first) and all(h in _INJECTION_FILTERS for h in heads):
+            if _is_look_up(first) and all(_is_filter(seg) for seg in others):
                 continue
             found.append(
                 f"{rel(path)}:{number}: ! line runs a command that no skill "
@@ -1356,8 +1418,8 @@ REMINDER_WINDOW = 10
 """Number of leading lines searched for the reminder."""
 
 PERMISSION_NOTE_RULES: tuple[str, ...] = (
-    "The only pre-approved commands are `mp --version` and `mp help <query>`.",
-    "Analysis code, every other `mp` command, and each file write follow the user's permission settings, so the user can get a prompt.",
+    "The only pre-approved commands are `mp --version` and `mp help` with no arguments.",
+    "A look-up with `mp help <query>`, analysis code, every other `mp` command, and each file write follow the user's permission settings, so the user can get a prompt.",
     "If a command is denied, do not try another interpreter, another path, or another form of the same command.",
     "Tell the user which command needs approval and what it does.",
     "A denial does not mean that Bash is blocked or that the environment is missing.",
@@ -1371,17 +1433,17 @@ _HEADING = re.compile(r"^(#{1,6})\s")
 def is_analysis_skill(allowed_tools: str) -> bool:
     """Tell whether an ``allowed-tools`` value belongs to an analysis skill.
 
-    An analysis skill looks up the API with the plugin environment's
-    ``mp help``, then writes code that reads Mixpanel data.
+    An analysis skill reads the built-in reference with the plugin
+    environment's ``mp help``, then writes code that reads Mixpanel data.
 
     Args:
         allowed_tools: The ``allowed-tools`` frontmatter value.
 
     Returns:
-        ``True`` when the value holds ``API_LOOKUP_GRANT``.
+        ``True`` when the value holds ``OVERVIEW_GRANT``.
     """
     entries = (re.sub(r"\s+", " ", entry) for entry in _split_tools(allowed_tools))
-    return any(entry == API_LOOKUP_GRANT for entry in entries)
+    return any(entry == OVERVIEW_GRANT for entry in entries)
 
 
 def markdown_section(text: str, heading: str) -> str | None:

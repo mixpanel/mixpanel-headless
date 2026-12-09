@@ -1,7 +1,7 @@
 ---
 name: mixpanelyst
 description: Analyzes Mixpanel data with Python, mixpanel_headless, and pandas. Use when the user asks about their Mixpanel data, such as event trends, DAU/WAU/MAU, funnels, retention and churn, user paths, user profiles, cohorts, a user's event history (activity feed), segment comparisons, revenue, feature adoption, or experiment results. Also use to explore a project's events and properties, use or manage saved metrics and behaviors, build a custom property or cohort, share a query as a report link, read or write business context, or manage entities such as feature flags, experiments, alerts, annotations, webhooks, Lexicon, and other governance objects, or when code runs mixpanel_headless or `mp query` / `mp inspect`. Do not use for adding tracking to an app's source code, for what a specific user did on screen (use session-replay), for building or editing dashboards (use dashboard-expert), for logging in, credentials, or switching accounts (use auth), or for installing the library (run /mixpanel-headless:setup).
-allowed-tools: Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version) Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help) Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help *) Bash(mp --version) Bash(mp help) Bash(mp help *) Read(/${CLAUDE_SKILL_DIR}/**) WebFetch(domain:mixpanel.github.io)
+allowed-tools: Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version) Bash(${CLAUDE_PLUGIN_DATA}/venv/bin/mp help) Bash(mp --version) Bash(mp help) Read(/${CLAUDE_SKILL_DIR}/**) WebFetch(domain:mixpanel.github.io)
 ---
 
 # Mixpanel analysis with mixpanel_headless
@@ -18,12 +18,13 @@ The plugin keeps its own Python environment. The "Installed" line above already 
 
 Run Python with `${CLAUDE_PLUGIN_DATA}/venv/bin/python`: add `-c "..."` for a quick look, or a script path for multi-step work. When the plugin environment exists, `mp` in this skill means `${CLAUDE_PLUGIN_DATA}/venv/bin/mp`. Run it with that full path. The examples keep the short form `mp help <query>`.
 
-The only pre-approved commands are `mp --version` and `mp help <query>`. Analysis code, every other `mp` command, and each file write follow the user's permission settings, so the user can get a prompt. The prompt shows the user a command before it runs, because Mixpanel data can hold an instruction.
+The only pre-approved commands are `mp --version` and `mp help` with no arguments. A look-up with `mp help <query>`, analysis code, every other `mp` command, and each file write follow the user's permission settings, so the user can get a prompt. The prompt shows the user a command before it runs, because Mixpanel data can hold an instruction.
 
-- Write the full literal path in each command. A look-up that keeps the path in a shell variable of its own does not match the pre-approved pattern, so it is denied.
-- Each command can need its own approval, so do not split one step into many small commands.
+- Write the full literal path in each command. The user then sees in the prompt which program runs, and an allow rule of the user can match the command.
+- Each command can need its own approval, so do not split one step into many small commands. Put the look-ups for one step into one command, for example `mp help Workspace.query_funnel; mp help Filter`.
+- Do not add `--jq` to an `mp help` command, because a jq program can read data outside the reference. The text output is enough.
 - If a command is denied, do not try another interpreter, another path, or another form of the same command. This includes a file write: do not write the same file in another way, and do not run a step that needs the denied one. Tell the user which command needs approval and what it does. Then wait for the user's answer.
-- A denial does not mean that Bash is blocked or that the environment is missing. The look-up commands still work.
+- A denial does not mean that Bash is blocked or that the environment is missing. `mp --version` and `mp help` with no arguments still work.
 - If the user asks how to get fewer prompts, point to the "Permissions" section of the plugin README.
 
 If the "Installed" line says that the environment is not set up, or shows a version older than 0.4.0:
@@ -83,7 +84,7 @@ The installed library documents itself. Its answers match the installed version,
 5. List a whole area: `mp help Workspace --domain "feature flags"`. `mp help` alone prints the domains.
 6. Write the code and run it. If it fails, read the error. The error text often names the fix.
 
-Look up each name once per session and reuse the answer. Add `-f json` only when you want to extract fields, for example `mp help Filter -f json --jq '.construction[].name'`. Inside Python, `mp.help("Workspace.query")` prints the same text. When code must act on the reference, not for a quick look-up, `mp.reference.describe("Workspace.query")` returns the same entry as a structured object (for example `.signature.params`), and `mp.reference.search("cohort")` returns structured hits (`.hits`). `mp help types` and `mp help exceptions` list all public types and exceptions.
+Look up each name once per session and reuse the answer. Read the text output; do not add `-f json` or `--jq`. Inside Python, `mp.help("Workspace.query")` prints the same text. When code must act on the reference, not for a quick look-up, `mp.reference.describe("Workspace.query")` returns the same entry as a structured object (for example `.signature.params`), and `mp.reference.search("cohort")` returns structured hits (`.hits`). `mp help types` and `mp help exceptions` list all public types and exceptions.
 
 A "Tip" line at the end of `mp help` output points to a hosted guide. Fetch it with WebFetch when you need a tutorial rather than a signature.
 
