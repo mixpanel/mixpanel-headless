@@ -44,6 +44,14 @@ exposes both the structured action list and the markdown string so
 :class:`Workspace.fetch_replay` and :class:`ReplayBundle` can lean on
 schema-stable activity labels.
 
+A recording is untrusted input, so the text that an action repeats from it
+is bounded. Node labels and descriptions, ``data-*`` selectors, page URLs,
+selected text, input text, and console messages are cut at fixed lengths
+(:data:`MAX_LABEL_LENGTH` and the constants after it), and a Selection event
+reads a fixed number of ranges. The cost of an analysis then grows with the
+size of the recording, not with the product of an event count and a text
+length.
+
 The structured-action mapping from internal interactions to public
 ``UserAction.action`` literals:
 
@@ -76,6 +84,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
+from itertools import islice
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
@@ -353,6 +362,112 @@ class AnalyzerResult:
 
 
 # =============================================================================
+# Limits on recording-supplied text
+# =============================================================================
+#
+# A recording is untrusted input. It controls its text nodes, attribute
+# values, page URLs, and selection ranges, and each action repeats some of
+# that text in its description, target, and metadata. The caps below bound
+# the repeated text, so the cost of an analysis grows with the size of the
+# recording, not with the product of an event count and a text length.
+
+MAX_LABEL_LENGTH = 200
+"""Cap for one piece of recording text in a description, before the ellipsis.
+
+It applies to a tag name, a descriptive attribute value, the node text in a
+description, the typed text of an input action, and the value of a
+``data-*`` selector. A selector whose name is longer than this cap is left
+out.
+"""
+
+MAX_DESCRIPTION_LENGTH = 1000
+"""Cap for one whole node description, before the ellipsis.
+
+Each part of a direct description has its own cap
+(:data:`MAX_LABEL_LENGTH`), so a direct description stays under this cap.
+An ancestor fallback (``tag in parent``) reuses the cached description of
+the parent, which can be an ancestor fallback too. This cap bounds that
+chain.
+"""
+
+MAX_URL_LENGTH = 2048
+"""Cap for the page URL of a Meta event, before the ellipsis."""
+
+MAX_MESSAGE_LENGTH = 2048
+"""Cap for one console error message, before the ellipsis."""
+
+MAX_SELECTOR_ATTRS = 20
+"""The most ``data-*`` selector attributes that one node keeps."""
+
+MAX_SELECTION_RANGES = 10
+"""The most ranges that one Selection event contributes to its description."""
+
+MAX_SELECTION_TEXT = 200
+"""Cap for the text of one selected range, before the ellipsis."""
+
+
+def _clip(value: Any, limit: int) -> str:
+    """Return the text form of a recording value, cut at ``limit`` characters.
+
+    Args:
+        value: A raw value from the recording. A value that is not a string
+            is changed to its text form first, which is the text that an
+            f-string gives it.
+        limit: The most characters to keep.
+
+    Returns:
+        The text. When it was longer than ``limit``, the first ``limit``
+        characters and an ellipsis.
+
+    Example:
+        ```python
+        _clip("Sign in", 200)   # "Sign in"
+        _clip("x" * 300, 200)   # "x" * 200 + "…"
+        _clip(42, 200)          # "42"
+        ```
+    """
+    text = value if isinstance(value, str) else str(value)
+    if len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+
+def _selected_text(text: str, start_offset: Any, end_offset: Any) -> str:
+    """Return the stripped text of one selection range, cut at the cap.
+
+    The offsets follow the slice rules: None is an open end, and a negative
+    offset counts from the end of the text. Only the first
+    :data:`MAX_SELECTION_TEXT` characters of the range are read, so the cost
+    does not depend on the length of ``text``. A longer range gives those
+    characters, stripped, and an ellipsis.
+
+    Args:
+        text: The whole text of the node.
+        start_offset: The raw ``startOffset`` of the range.
+        end_offset: The raw ``endOffset`` of the range.
+
+    Returns:
+        The selected text, or ``""`` when the range is empty or the part
+        that was read is blank.
+
+    Raises:
+        TypeError: An offset is neither an integer nor None.
+
+    Example:
+        ```python
+        _selected_text("hello world", 6, 11)     # "world"
+        _selected_text("hello world", -5, None)  # "world"
+        _selected_text("x" * 5000, 0, None)      # "x" * 200 + "…"
+        ```
+    """
+    start, stop, _ = slice(start_offset, end_offset).indices(len(text))
+    if stop - start <= MAX_SELECTION_TEXT:
+        return text[start:stop].strip()
+    head = text[start : start + MAX_SELECTION_TEXT].strip()
+    return head + "…" if head else ""
+
+
+# =============================================================================
 # DOMTracker
 # =============================================================================
 
@@ -366,17 +481,25 @@ def _selector_attrs(sanitized_attrs: dict[str, Any]) -> dict[str, str]:
     public helper working for whatever convention a project actually uses,
     rather than a hard-coded allowlist.
 
+    A value longer than :data:`MAX_LABEL_LENGTH` is cut with an ellipsis. An
+    attribute whose name is longer than that is left out, because a cut name
+    is a different selector.
+
     Args:
         sanitized_attrs: A node's already-sanitized ``{attr: value}`` map.
 
     Returns:
         The subset whose keys start with ``data-`` and whose values are
-        non-empty strings. Empty when the node carries no such attribute.
+        non-empty strings, with each value cut at the cap. Empty when the
+        node carries no such attribute.
     """
     return {
-        k: v
+        k: _clip(v, MAX_LABEL_LENGTH)
         for k, v in sanitized_attrs.items()
-        if k.startswith("data-") and isinstance(v, str) and v
+        if k.startswith("data-")
+        and len(k) <= MAX_LABEL_LENGTH
+        and isinstance(v, str)
+        and v
     }
 
 
@@ -387,6 +510,15 @@ class DOMTracker:
     Walks ``FullSnapshot`` roots, applies ``Mutation.adds`` / removes /
     text-changes / attribute-changes, and exposes
     :meth:`get_node_description` for human-readable element labels.
+
+    The tracker bounds the recording text that a description can repeat. A
+    tag name and a descriptive attribute value are cut at
+    :data:`MAX_LABEL_LENGTH` when they are stored. A ``data-*`` selector
+    value is cut at the same length, a selector with a longer name is left
+    out, and a node keeps at most :data:`MAX_SELECTOR_ATTRS` selectors. Node
+    text that is a string is stored whole, because selection offsets index
+    into it, and is cut where a description uses it. A whole description is
+    cut at :data:`MAX_DESCRIPTION_LENGTH`.
     """
 
     INTERACTIVE_TAGS = {
@@ -432,6 +564,43 @@ class DOMTracker:
             return stripped
         return value
 
+    @staticmethod
+    def _node_text(value: Any) -> Any:
+        """Sanitize a text value before the tracker stores it.
+
+        A string is kept whole, because selection offsets index into it;
+        each reader bounds what it reads. Any other value has no offsets,
+        so it is stored as its text form, cut at :data:`MAX_LABEL_LENGTH`.
+
+        Args:
+            value: The raw ``textContent`` or mutation text value.
+
+        Returns:
+            The sanitized text, or a falsy value when there is no text.
+        """
+        text = DOMTracker._sanitize_value(value)
+        if not text or isinstance(text, str):
+            return text
+        return _clip(text, MAX_LABEL_LENGTH)
+
+    def _keep_selectors(self, node_id: int, sanitized_attrs: dict[str, Any]) -> None:
+        """Merge a node's ``data-*`` selectors, up to the count cap.
+
+        A selector that the node already has is updated. A new selector is
+        added only while the node has fewer than :data:`MAX_SELECTOR_ATTRS`.
+
+        Args:
+            node_id: The id of a tracked node.
+            sanitized_attrs: The node's sanitized ``{attr: value}`` map.
+        """
+        selector_attrs = _selector_attrs(sanitized_attrs)
+        if not selector_attrs:
+            return
+        selectors = self.nodes[node_id].setdefault("selectors", {})
+        for name, value in selector_attrs.items():
+            if name in selectors or len(selectors) < MAX_SELECTOR_ATTRS:
+                selectors[name] = value
+
     def add_node(self, node: dict[str, Any], parent_id: int | None = None) -> None:
         """Walk a FullSnapshot / mutation-add root and record element nodes.
 
@@ -474,14 +643,16 @@ class DOMTracker:
             }
 
             if node_type == NodeType.ELEMENT:
-                tag_name = current_node.get("tagName", "").lower()
+                tag_name = _clip(
+                    current_node.get("tagName", "").lower(), MAX_LABEL_LENGTH
+                )
                 attributes = current_node.get("attributes", {})
                 self.nodes[node_id]["tag"] = tag_name
                 sanitized_attrs = {
                     k: v for k, v in attributes.items() if self._sanitize_value(v)
                 }
                 descriptive_attrs = {
-                    attr: sanitized_attrs[attr]
+                    attr: _clip(sanitized_attrs[attr], MAX_LABEL_LENGTH)
                     for attr in self.DESCRIPTIVE_ATTRS
                     if attr in sanitized_attrs
                 }
@@ -489,15 +660,13 @@ class DOMTracker:
                 if descriptive_attrs:
                     self.nodes[node_id]["attributes"] = descriptive_attrs
 
-                selector_attrs = _selector_attrs(sanitized_attrs)
-                if selector_attrs:
-                    self.nodes[node_id]["selectors"] = selector_attrs
+                self._keep_selectors(node_id, sanitized_attrs)
 
                 if tag_name in self.INTERACTIVE_TAGS:
                     self.nodes[node_id]["text"] = self._extract_text(current_node)
 
             elif node_type == NodeType.TEXT:
-                text_content = self._sanitize_value(current_node.get("textContent", ""))
+                text_content = self._node_text(current_node.get("textContent", ""))
                 if text_content:
                     self.nodes[node_id]["text"] = text_content
                     if (
@@ -527,7 +696,7 @@ class DOMTracker:
 
     def update_text(self, node_id: int, text: str) -> None:
         """Update the text of a node + its interactive ancestor, if any."""
-        sanitized_text = self._sanitize_value(text)
+        sanitized_text = self._node_text(text)
         if node_id in self.nodes:
             if sanitized_text:
                 self.nodes[node_id]["text"] = sanitized_text
@@ -549,7 +718,7 @@ class DOMTracker:
             k: v for k, v in attributes.items() if self._sanitize_value(v)
         }
         descriptive_attrs = {
-            attr: sanitized_attrs[attr]
+            attr: _clip(sanitized_attrs[attr], MAX_LABEL_LENGTH)
             for attr in self.DESCRIPTIVE_ATTRS
             if attr in sanitized_attrs
         }
@@ -557,9 +726,7 @@ class DOMTracker:
             if "attributes" not in self.nodes[node_id]:
                 self.nodes[node_id]["attributes"] = {}
             self.nodes[node_id]["attributes"].update(descriptive_attrs)
-            selector_attrs = _selector_attrs(sanitized_attrs)
-            if selector_attrs:
-                self.nodes[node_id].setdefault("selectors", {}).update(selector_attrs)
+            self._keep_selectors(node_id, sanitized_attrs)
             self._description_cache.pop(node_id, None)
 
     def get_node_selectors(self, node_id: int) -> dict[str, str]:
@@ -637,7 +804,7 @@ class DOMTracker:
             parts.append(f'alt="{attrs["alt"]}"')
             has_meaningful_info = True
         elif text:
-            parts.append(f'"{text}"')
+            parts.append(f'"{_clip(text, MAX_LABEL_LENGTH)}"')
             has_meaningful_info = True
         elif attrs.get("placeholder") is not None:
             parts.append(f'placeholder="{attrs["placeholder"]}"')
@@ -670,6 +837,11 @@ class DOMTracker:
     def _get_ancestor_context(self, node_id: int) -> str | None:
         """Walk up to :data:`MAX_ANCESTOR_DEPTH` parents for descriptive context.
 
+        The description of the parent can come from the cache, where it can
+        be an ancestor fallback too, so the result is cut at
+        :data:`MAX_DESCRIPTION_LENGTH`. Without the cut, a chain of unlabeled
+        nodes gives each node a longer description than its parent.
+
         Returns:
             ``"{tag} in {parent_description}"`` when a describable ancestor
             is reachable; None otherwise.
@@ -693,7 +865,7 @@ class DOMTracker:
                 parent_id
             ) or self._build_node_description(parent_id)
             if parent_desc:
-                return f"{tag} in {parent_desc}"
+                return _clip(f"{tag} in {parent_desc}", MAX_DESCRIPTION_LENGTH)
 
             if parent_id in self.nodes:
                 parent_id = self.nodes[parent_id].get("parent_id")
@@ -758,6 +930,10 @@ def _bounds_ints(bounds: Any) -> list[int] | None:
 def _clean_role(raw_role: Any) -> str:
     """Return a stripped element role, or ``"element"`` when unusable.
 
+    A role over the wireframe label cap (:data:`_MAX_ELEMENT_TEXT`) is cut
+    with an ellipsis, as a label is. A tap repeats the role of the element
+    that it hits, so the role needs the same bound as the label.
+
     Args:
         raw_role: The raw ``role`` value.
 
@@ -765,7 +941,7 @@ def _clean_role(raw_role: Any) -> str:
         The role string.
     """
     role = raw_role.strip() if isinstance(raw_role, str) else ""
-    return role or "element"
+    return _clip(role, _MAX_ELEMENT_TEXT) or "element"
 
 
 def _clean_label(raw_text: Any) -> str:
@@ -1458,7 +1634,8 @@ class MobileWireframeTracker:
         element that is not a dict is skipped. A role that is not a
         non-blank string renders as ``element``. A label is stripped, its
         ``|`` characters become ``/``, and it is cut at
-        :attr:`MAX_ELEMENT_TEXT` characters with an ellipsis.
+        :attr:`MAX_ELEMENT_TEXT` characters with an ellipsis. A role is
+        stripped and cut at the same length.
 
         Args:
             elements: The raw ``elements`` list of the payload.
@@ -1678,13 +1855,16 @@ class EventAnalyzer:
 
         A positive finite ``width`` becomes the touch coordinate space for
         wireframe scaling. A non-empty ``href`` updates the current URL and
-        emits a ``navigate`` action.
+        emits a ``navigate`` action. The URL is cut at
+        :data:`MAX_URL_LENGTH`, because every later action carries it. A
+        value that is not a string is changed to its text form first.
         """
         width = _positive_number(data.get("width"))
         if width is not None:
             self.meta_width = width
         url = data.get("href")
         if url:
+            url = _clip(url, MAX_URL_LENGTH)
             self.current_url = url
             self.pages.append(PageVisit(timestamp=timestamp, url=url))
             self._emit(
@@ -2111,7 +2291,11 @@ class EventAnalyzer:
         self.last_scroll_time = timestamp
 
     def _process_input(self, timestamp: int, data: dict[str, Any]) -> None:
-        """Emit a debounced input action (per-node, :data:`INPUT_DEBOUNCE_MS`)."""
+        """Emit a debounced input action (per-node, :data:`INPUT_DEBOUNCE_MS`).
+
+        The typed text in the description is cut at :data:`MAX_LABEL_LENGTH`.
+        ``metadata["text_length"]`` is the full length of a string text.
+        """
         node_id = data.get("id")
         text = data.get("text", "")
         is_checked = data.get("isChecked")
@@ -2132,7 +2316,8 @@ class EventAnalyzer:
             state = "checked" if is_checked else "unchecked"
             description = f"Set {node_desc} to {state}"
         elif text:
-            description = f"Entered '{text}' in {node_desc}"
+            typed = _clip(text, MAX_LABEL_LENGTH)
+            description = f"Entered '{typed}' in {node_desc}"
         else:
             description = f"Modified {node_desc}"
 
@@ -2153,7 +2338,33 @@ class EventAnalyzer:
         )
 
     def _process_selection(self, timestamp: int, data: dict[str, Any]) -> None:
-        """Emit a debounced text-selection action when the user selects text."""
+        """Emit a debounced text-selection action when the user selects text.
+
+        One event costs a fixed amount of work, whatever its range count
+        and the length of the node text. Only the first
+        :data:`MAX_SELECTION_RANGES` ranges are read, and each selected text
+        is cut at :data:`MAX_SELECTION_TEXT` characters (see
+        :func:`_selected_text`). When the event has more ranges and a read
+        range gave text, a final ``…`` piece marks the ranges that were not
+        read. ``metadata["range_count"]`` is always the full count.
+
+        Args:
+            timestamp: Unix ms timestamp of the event.
+            data: The event ``data`` dict (``ranges`` list).
+
+        Raises:
+            AttributeError: A range that is read is not a dict.
+            TypeError: An offset of a range that is read is neither an
+                integer nor None.
+
+        Example:
+            ```python
+            # One range over the text "hello world", offsets 6 to 11:
+            # -> "Selected 'world'"
+            # Two ranges: -> "Selected 'hello ... world'"
+            # 25 ranges with text: the first 10 texts, then " ... …"
+            ```
+        """
         ranges = data.get("ranges", [])
         if not ranges:
             return
@@ -2161,11 +2372,9 @@ class EventAnalyzer:
         if timestamp - self.last_selection_time > self.SELECTION_DEBOUNCE_MS:
             selected_texts: list[str] = []
 
-            for range_data in ranges:
+            for range_data in islice(ranges, MAX_SELECTION_RANGES):
                 start_node_id = range_data.get("start")
                 end_node_id = range_data.get("end")
-                start_offset = range_data.get("startOffset", 0)
-                end_offset = range_data.get("endOffset", 0)
 
                 if (
                     start_node_id == end_node_id
@@ -2174,12 +2383,17 @@ class EventAnalyzer:
                 ):
                     node_data = self.dom_tracker.nodes[start_node_id]
                     if "text" in node_data:
-                        text_content = node_data["text"]
-                        text = text_content[start_offset:end_offset].strip()
+                        text = _selected_text(
+                            node_data["text"],
+                            range_data.get("startOffset", 0),
+                            range_data.get("endOffset", 0),
+                        )
                         if text:
                             selected_texts.append(text)
 
             if selected_texts:
+                if len(ranges) > MAX_SELECTION_RANGES:
+                    selected_texts.append("…")
                 combined = " ... ".join(selected_texts)
                 description = f"Selected '{combined}'"
             else:
@@ -2195,7 +2409,10 @@ class EventAnalyzer:
         self.last_selection_time = timestamp
 
     def _process_plugin_event(self, timestamp: int, data: dict[str, Any]) -> None:
-        """Emit console_error actions for `rrweb/console@*` plugin payloads."""
+        """Emit console_error actions for `rrweb/console@*` plugin payloads.
+
+        The joined message is cut at :data:`MAX_MESSAGE_LENGTH`.
+        """
         plugin = data.get("plugin", "")
         if not plugin.startswith("rrweb/console@"):
             return
@@ -2209,7 +2426,9 @@ class EventAnalyzer:
         if not messages:
             return
 
-        message = " ".join(str(m).strip('"') for m in messages)
+        message = _clip(
+            " ".join(str(m).strip('"') for m in messages), MAX_MESSAGE_LENGTH
+        )
         if not message:
             return
 
