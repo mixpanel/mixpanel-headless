@@ -81,6 +81,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -604,35 +605,33 @@ class DOMTracker:
     def add_node(self, node: dict[str, Any], parent_id: int | None = None) -> None:
         """Walk a FullSnapshot / mutation-add root and record element nodes.
 
+        The walk is breadth-first, and the queue is a deque. The tracked
+        nodes and the queued entries together never pass :attr:`MAX_NODES`:
+        the walk reads a child list only as far as that room allows, and at
+        the limit it reads no child list. So the work of one walk does not
+        depend on the length of a child list. An entry that is not a dict,
+        and a ``childNodes`` value that is not a list, are skipped.
+
         Args:
             node: The rrweb node dict to ingest.
             parent_id: Optional parent rrweb node id for ancestor traversal.
         """
-        queue: list[tuple[dict[str, Any], int | None]] = [(node, parent_id)]
+        queue: deque[tuple[dict[str, Any], int | None]] = deque([(node, parent_id)])
 
         while queue:
-            current_node, current_parent_id = queue.pop(0)
+            current_node, current_parent_id = queue.popleft()
+            if not isinstance(current_node, dict):
+                continue
 
             node_id = current_node.get("id")
             if node_id is None:
                 continue
 
             if node_id not in self.nodes and len(self.nodes) >= self.MAX_NODES:
-                # Skip every new node once at the cap — and stop descending into
-                # its subtree (we `continue` before enqueuing children). The
-                # reached_max_nodes flag only de-dupes the log; it must NOT gate
-                # the skip itself, or only the first over-limit node is dropped
-                # and the map grows past MAX_NODES unbounded.
-                #
-                # Expected on large real sessions (complex SPA full-snapshots
-                # routinely exceed MAX_NODES); the analyzer degrades gracefully.
-                # DEBUG, not WARNING — this matches the upstream analyzer's
-                # intent and isn't actionable for callers.
-                if not self.reached_max_nodes:
-                    log.debug(
-                        "DOMTracker reached maximum node limit; skipping new nodes"
-                    )
-                    self.reached_max_nodes = True
+                # Skip every new node at the cap, and do not descend into its
+                # subtree. The flag only de-dupes the log; it must not gate
+                # the skip, or the map grows past MAX_NODES.
+                self._note_node_limit()
                 continue
 
             node_type = current_node.get("type")
@@ -676,14 +675,34 @@ class DOMTracker:
                     ):
                         self.nodes[current_parent_id]["text"] = text_content
 
-            for child in current_node.get("childNodes", []):
-                queue.append((child, node_id))
+            children = current_node.get("childNodes")
+            if not isinstance(children, list) or not children:
+                continue
+            room = self.MAX_NODES - len(self.nodes) - len(queue)
+            if room < len(children):
+                self._note_node_limit()
+            if room > 0:
+                queue.extend((child, node_id) for child in islice(children, room))
+
+    def _note_node_limit(self) -> None:
+        """Record that the walk skipped nodes at :attr:`MAX_NODES`; log it once.
+
+        Expected on large real sessions (complex SPA full snapshots often
+        pass the limit), and the analyzer degrades gracefully. DEBUG, not
+        WARNING, because it is not actionable for callers.
+        """
+        if not self.reached_max_nodes:
+            log.debug("DOMTracker reached maximum node limit; skipping new nodes")
+            self.reached_max_nodes = True
 
     def _extract_text(self, node: dict[str, Any]) -> str:
         """Concatenate direct text-child content for an interactive element."""
         texts: list[str] = []
-        for child in node.get("childNodes", []):
-            if child.get("type") == NodeType.TEXT:
+        children = node.get("childNodes")
+        if not isinstance(children, list):
+            return ""
+        for child in children:
+            if isinstance(child, dict) and child.get("type") == NodeType.TEXT:
                 text = self._sanitize_value(child.get("textContent", ""))
                 if text:
                     texts.append(text)
@@ -757,7 +776,10 @@ class DOMTracker:
 
         Returns a description built from the node's own tag / attributes /
         text, falling back to ancestor context, then to the literal
-        ``"element"`` sentinel.
+        ``"element"`` sentinel. The sentinel is cached only for a node that
+        the tracker holds. A lookup of an unknown id caches nothing, so the
+        cache does not grow with the ids that the events name, and a node
+        that the recording adds later gets its own description.
         """
         if node_id in self._description_cache:
             return self._description_cache[node_id]
@@ -773,7 +795,8 @@ class DOMTracker:
             return ancestor_desc
 
         fallback = "element"
-        self._description_cache[node_id] = fallback
+        if node_id in self.nodes:
+            self._description_cache[node_id] = fallback
         return fallback
 
     def _build_node_description(self, node_id: int) -> str | None:

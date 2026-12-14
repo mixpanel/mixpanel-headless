@@ -33,7 +33,22 @@ may include API changes.
 - `MixpanelAPIClient.get_business_context_chain()`; the project read carries
   the organization context.
 
+### Fixed
+
+- In a session replay analysis, a click on an element before the recording
+  adds that element no longer hides the element's label in later actions.
+  Before, the first lookup cached `element` as the description, and later
+  clicks kept it.
+
 ### Security
+
+- The session replay analyzer bounds its walk of the DOM. Before, the time
+  grew with the square of the child count, so one node with 600,000 empty
+  children (about 2 MB of JSON) took about 20 seconds to read. Now one walk
+  reads a child list only as far as the node limit (50,000 nodes) allows,
+  and its queue removes each entry in constant time. A child entry that is
+  not a dict, and a `childNodes` value that is not a list, are skipped.
+  Before, they stopped the analysis with an exception.
 
 - The session replay analyzer bounds the text that it copies from a
   recording. Before, a crafted recording could make one analysis use memory

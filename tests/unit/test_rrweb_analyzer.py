@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 import tracemalloc
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, SupportsIndex
 
@@ -741,6 +743,49 @@ class TestDescriptionFallbacks:
 # =============================================================================
 
 
+_WIDE_CHILD_COUNT = 600_000
+"""Children of the wide node in the linear-time tests."""
+
+_WIDE_NODE_SECONDS = 2.0
+"""Time budget for the wide-node tests: a linear walk takes a fraction of it."""
+
+
+class _CountingChildren(list[Any]):
+    """A child list that counts the entries that a walk reads from it."""
+
+    reads: int
+
+    def __init__(self, items: list[Any]) -> None:
+        """Store the entries and start the count at zero.
+
+        Args:
+            items: The child entries.
+        """
+        super().__init__(items)
+        self.reads = 0
+
+    def __iter__(self) -> Iterator[Any]:
+        """Yield each entry and count it."""
+        for item in super().__iter__():
+            self.reads += 1
+            yield item
+
+
+def _wide_div(node_id: int, children: list[Any]) -> dict[str, Any]:
+    """Build a div whose child list is the given list object.
+
+    Args:
+        node_id: The id of the div.
+        children: The child list, kept as the same object.
+
+    Returns:
+        The rrweb element node dict.
+    """
+    node = _element_node(node_id, "div")
+    node["childNodes"] = children
+    return node
+
+
 class TestDOMTrackerDirect:
     """Direct DOMTracker exercises beyond what analyzer integration covers."""
 
@@ -794,6 +839,188 @@ class TestDOMTrackerDirect:
         tracker.add_node(_element_node(1, "button", attributes={"id": "updated"}))
         assert len(tracker.nodes) == 2
         assert tracker.nodes[1]["attributes"]["id"] == "updated"
+
+    def test_description_cache_does_not_grow_for_unknown_node_ids(self) -> None:
+        """A lookup of a node id that the tracker does not hold caches nothing."""
+        tracker = DOMTracker()
+        tracker.add_node(_element_node(1, "div"))
+        for unknown_id in range(1000, 1500):
+            assert tracker.get_node_description(unknown_id) == "element"
+        assert not tracker._description_cache
+
+    def test_node_added_after_a_lookup_gets_its_own_description(self) -> None:
+        """A node that the recording adds after a lookup of its id is described."""
+        tracker = DOMTracker()
+        tracker.add_node(_element_node(1, "div"))
+        assert tracker.get_node_description(500) == "element"
+        tracker.add_node(
+            _element_node(500, "button", attributes={"aria-label": "Buy"}), 1
+        )
+        assert tracker.get_node_description(500) == 'button "Buy"'
+
+    def test_click_before_the_node_is_added_does_not_hide_its_label(self) -> None:
+        """A click on an id that a later mutation adds names the node after that."""
+        events = [
+            _meta(1_000, "https://example.com/"),
+            _full_snapshot(1_500, _document_root(_element_node(10, "div"))),
+            _click(2_000, 500),
+            _mutation(
+                3_000,
+                adds=[
+                    {
+                        "parentId": 10,
+                        "node": _element_node(
+                            500, "button", attributes={"aria-label": "Buy"}
+                        ),
+                    }
+                ],
+            ),
+            _click(5_000, 500),
+        ]
+        actions = RrwebAnalyzer().analyze(events).actions
+        clicks = [a for a in actions if a.action == "click"]
+        assert [a.description for a in clicks] == [
+            "Clicked element",
+            'Clicked button "Buy"',
+        ]
+
+    def test_snapshot_over_the_limit_keeps_the_first_nodes(self) -> None:
+        """A snapshot over the limit keeps exactly the limit, in walk order."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 10
+        children = [_element_node(node_id, "div") for node_id in range(2, 1002)]
+        tracker.add_node(_wide_div(1, children))
+        assert list(tracker.nodes) == list(range(1, 11))
+        assert tracker.reached_max_nodes
+
+    def test_walk_reads_no_more_children_than_the_limit(self) -> None:
+        """A walk stops to read a child list when the tracker has no more room."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 10
+        children = _CountingChildren(
+            [_element_node(node_id, "div") for node_id in range(2, 100_002)]
+        )
+        tracker.add_node(_wide_div(1, children))
+        assert children.reads == tracker.MAX_NODES - 1
+        assert len(tracker.nodes) == tracker.MAX_NODES
+
+    def test_queued_entries_count_against_the_room(self) -> None:
+        """Entries that wait in the queue use up room, so later lists are not read."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 10
+        first = _CountingChildren([_element_node(i, "div") for i in range(100, 200)])
+        second = _CountingChildren([_element_node(i, "div") for i in range(200, 300)])
+        tracker.add_node(_wide_div(1, [_wide_div(2, first), _wide_div(3, second)]))
+        assert (first.reads, second.reads) == (7, 0)
+        assert list(tracker.nodes) == [1, 2, 3, *range(100, 107)]
+
+    def test_snapshot_that_fits_the_limit_does_not_note_it(self) -> None:
+        """A snapshot of exactly the limit keeps every node and sets no flag."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 3
+        tracker.add_node(_wide_div(1, [_element_node(2, "a"), _element_node(3, "a")]))
+        assert list(tracker.nodes) == [1, 2, 3]
+        assert not tracker.reached_max_nodes
+
+    def test_entries_without_an_id_do_not_use_up_the_room(self) -> None:
+        """Child entries that the walk skips leave room for the nodes after them."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 4
+        inner = [_element_node(node_id, "div") for node_id in range(10, 20)]
+        tracker.add_node(_wide_div(1, [{}, {}, _wide_div(2, inner)]))
+        assert list(tracker.nodes) == [1, 2, 10, 11]
+
+    def test_no_child_is_read_once_the_limit_is_reached(self) -> None:
+        """At the limit, a walk updates a known node and reads none of its children."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 2
+        tracker.add_node(_element_node(1, "div"))
+        tracker.add_node(_element_node(2, "div"))
+        children = _CountingChildren([_element_node(3, "div")] * 100)
+        refreshed = _wide_div(1, children)
+        refreshed["attributes"] = {"aria-label": "Refreshed"}
+        tracker.add_node(refreshed)
+        assert children.reads == 0
+        assert tracker.nodes[1]["attributes"] == {"aria-label": "Refreshed"}
+        assert len(tracker.nodes) == 2
+
+    @pytest.mark.parametrize("junk", [5, "x", None, ["y"], 1.5, True])
+    def test_child_entry_that_is_not_a_dict_is_skipped(self, junk: Any) -> None:
+        """A child entry that is not a dict is skipped, and its siblings are kept."""
+        tracker = DOMTracker()
+        tracker.add_node(_wide_div(1, [junk, _element_node(2, "span"), junk]))
+        assert list(tracker.nodes) == [1, 2]
+
+    @pytest.mark.parametrize("junk", [5, "x", None, ["y"]])
+    def test_interactive_text_skips_entries_that_are_not_dicts(self, junk: Any) -> None:
+        """The text of an interactive element skips child entries that are not dicts."""
+        tracker = DOMTracker()
+        button = _element_node(1, "button", text="Go")
+        button["childNodes"].insert(0, junk)
+        tracker.add_node(button)
+        assert tracker.get_node_description(1) == 'button "Go"'
+
+    @pytest.mark.parametrize("tag", ["div", "button"])
+    @pytest.mark.parametrize("child_nodes", [5, "abc", {"id": 9}, None, 1.5])
+    def test_child_list_that_is_not_a_list_is_ignored(
+        self, tag: str, child_nodes: Any
+    ) -> None:
+        """A ``childNodes`` value that is not a list gives no children."""
+        tracker = DOMTracker()
+        node = _element_node(1, tag)
+        node["childNodes"] = child_nodes
+        tracker.add_node(node)
+        assert list(tracker.nodes) == [1]
+
+    @pytest.mark.parametrize("junk", [5, "x", None, ["y"]])
+    def test_root_that_is_not_a_dict_is_skipped(self, junk: Any) -> None:
+        """A root entry that is not a dict adds nothing."""
+        tracker = DOMTracker()
+        tracker.add_node(junk)
+        assert not tracker.nodes
+
+    def test_snapshot_with_junk_children_is_analyzed(self) -> None:
+        """Junk child entries do not stop an analysis or change its output."""
+        clean = _element_node(10, "button", text="Buy")
+        junk = _element_node(10, "button", text="Buy")
+        junk["childNodes"] = [7, *junk["childNodes"], None, "x"]
+        outputs = [
+            analyze_events(
+                [
+                    _meta(1_000, "https://example.com/"),
+                    _full_snapshot(1_500, _document_root(button)),
+                    _click(2_000, 10),
+                ]
+            )
+            for button in (clean, junk)
+        ]
+        assert outputs[0] == outputs[1]
+        assert outputs[1].endswith('Clicked button "Buy"')
+
+    @pytest.mark.parametrize("path", ["full_snapshot", "mutation"])
+    def test_wide_node_finishes_in_linear_time(
+        self, path: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A node with a very large child list finishes within a small time budget.
+
+        The children are references to one empty dict, so the payload is
+        about three bytes of JSON for each child. The node limit is raised
+        for this test, so the walk queues every child. A queue that removes
+        its first entry by a shift of the whole list takes far longer.
+        """
+        monkeypatch.setattr(DOMTracker, "MAX_NODES", 2 * _WIDE_CHILD_COUNT)
+        wide = _element_node(10, "div")
+        wide["childNodes"] = [{}] * _WIDE_CHILD_COUNT
+        if path == "full_snapshot":
+            events = [_full_snapshot(1_000, _document_root(wide))]
+        else:
+            events = [
+                _full_snapshot(1_000, _document_root()),
+                _mutation(2_000, adds=[{"parentId": 3, "node": wide}]),
+            ]
+        start = time.perf_counter()
+        analyze_events(events)
+        assert time.perf_counter() - start < _WIDE_NODE_SECONDS
 
 
 # =============================================================================
@@ -1770,11 +1997,7 @@ class TestWireframeTrackerLimits:
         assert result == "1: Wireframe: button:Go"
 
     def test_long_role_is_cut(self) -> None:
-        """A role over 50 characters is cut and gets an ellipsis.
-
-        Intentional difference from the upstream analyzer: upstream keeps
-        the whole role.
-        """
+        """A role over 50 characters is cut and gets an ellipsis, as a label is."""
         result = analyze_events([_wireframe(1000, _el("r" * 60, "Go"))])
         assert result == f"1: Wireframe: {'r' * 50}…:Go"
 
