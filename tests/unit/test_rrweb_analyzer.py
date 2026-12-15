@@ -984,11 +984,38 @@ class TestDOMTrackerDirect:
     def test_interactive_text_stops_at_the_child_cap(
         self, index: int, text: str
     ) -> None:
-        """A text child at the last read position counts; one after it does not."""
+        """A text child at the last read position counts; one after it does not.
+
+        The text child has an id, so the walk reaches it after the element.
+        A text child past the cap must not name the element from there.
+        """
         tracker = DOMTracker()
         button = _element_node(1, "button")
-        button["childNodes"] = [*([{}] * index), {"type": 3, "textContent": "Go"}]
+        button["childNodes"] = [
+            *([{}] * index),
+            {"id": 500, "type": 3, "textContent": "Go"},
+        ]
         tracker.add_node(button)
+        assert tracker.nodes[500]["text"] == "Go"
+        assert tracker.nodes[1]["text"] == text
+
+    @pytest.mark.parametrize(
+        ("index", "text"),
+        [(DOMTracker.MAX_TEXT_CHILDREN - 1, "New"), (DOMTracker.MAX_TEXT_CHILDREN, "")],
+    )
+    def test_text_change_names_the_element_only_inside_the_child_cap(
+        self, index: int, text: str
+    ) -> None:
+        """A text mutation renames the element only for a child inside the cap."""
+        tracker = DOMTracker()
+        button = _element_node(1, "button")
+        button["childNodes"] = [
+            *([{}] * index),
+            {"id": 500, "type": 3, "textContent": " "},
+        ]
+        tracker.add_node(button)
+        tracker.update_text(500, "New")
+        assert tracker.nodes[500]["text"] == "New"
         assert tracker.nodes[1]["text"] == text
 
     @pytest.mark.parametrize("junk", [5, "x", None, ["y"]])

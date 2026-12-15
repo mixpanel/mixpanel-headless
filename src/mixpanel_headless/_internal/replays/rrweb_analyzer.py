@@ -619,10 +619,12 @@ class DOMTracker:
             node: The rrweb node dict to ingest.
             parent_id: Optional parent rrweb node id for ancestor traversal.
         """
-        queue: deque[tuple[dict[str, Any], int | None]] = deque([(node, parent_id)])
+        # Each entry holds a node, its parent id, and its position in the
+        # parent's child list. The root counts as position 0.
+        queue: deque[tuple[Any, int | None, int]] = deque([(node, parent_id, 0)])
 
         while queue:
-            current_node, current_parent_id = queue.popleft()
+            current_node, current_parent_id, position = queue.popleft()
             if not isinstance(current_node, dict):
                 continue
 
@@ -669,10 +671,14 @@ class DOMTracker:
 
             elif node_type == NodeType.TEXT:
                 text_content = self._node_text(current_node.get("textContent", ""))
+                names_parent = position < self.MAX_TEXT_CHILDREN
+                if not names_parent:
+                    self.nodes[node_id]["names_parent"] = False
                 if text_content:
                     self.nodes[node_id]["text"] = text_content
                     if (
-                        current_parent_id
+                        names_parent
+                        and current_parent_id
                         and current_parent_id in self.nodes
                         and "text" in self.nodes[current_parent_id]
                     ):
@@ -685,7 +691,10 @@ class DOMTracker:
             if room < len(children):
                 self._note_node_limit()
             if room > 0:
-                queue.extend((child, node_id) for child in islice(children, room))
+                queue.extend(
+                    (child, node_id, child_position)
+                    for child_position, child in enumerate(islice(children, room))
+                )
 
     def _note_node_limit(self) -> None:
         """Record that the walk skipped nodes at :attr:`MAX_NODES`; log it once.
@@ -703,7 +712,9 @@ class DOMTracker:
 
         Only the first :attr:`MAX_TEXT_CHILDREN` children are read, so a wide
         element costs a fixed amount of work, also at the node limit. A known
-        element that a walk adds again at the limit keeps its text.
+        element that a walk adds again at the limit keeps its text. A text
+        child past the cap does not name the element later either:
+        :meth:`add_node` and :meth:`update_text` apply the same cap.
         """
         texts: list[str] = []
         children = node.get("childNodes")
@@ -722,7 +733,11 @@ class DOMTracker:
         self._description_cache.pop(node_id, None)
 
     def update_text(self, node_id: int, text: str) -> None:
-        """Update the text of a node + its interactive ancestor, if any."""
+        """Update the text of a node + its interactive ancestor, if any.
+
+        A text node past the first :attr:`MAX_TEXT_CHILDREN` children of its
+        parent does not change the parent's text, as in :meth:`add_node`.
+        """
         sanitized_text = self._node_text(text)
         if node_id in self.nodes:
             if sanitized_text:
@@ -731,8 +746,14 @@ class DOMTracker:
                 self.nodes[node_id].pop("text", None)
             self._description_cache.pop(node_id, None)
 
-        parent_id = self.nodes.get(node_id, {}).get("parent_id")
-        if parent_id and parent_id in self.nodes and "text" in self.nodes[parent_id]:
+        node_data = self.nodes.get(node_id, {})
+        parent_id = node_data.get("parent_id")
+        if (
+            node_data.get("names_parent", True)
+            and parent_id
+            and parent_id in self.nodes
+            and "text" in self.nodes[parent_id]
+        ):
             if sanitized_text:
                 self.nodes[parent_id]["text"] = sanitized_text
             else:
