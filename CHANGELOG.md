@@ -99,6 +99,42 @@ may include API changes.
   text for `Account` now shows a `TypeAdapter` with
   `hide_input_in_errors=True`, because a plain `TypeAdapter(Account)` shows
   the input value in its errors.
+- The session replay analyzer bounds its walk of the DOM. Before, the time
+  grew with the square of the child count, so one node with 600,000 empty
+  children (about 2 MB of JSON) took about 20 seconds to read. Now one walk
+  reads a child list only as far as the node limit (50,000 nodes) allows,
+  and its queue removes each entry in constant time. When the analyzer adds
+  a button, link, or other interactive element, the text of that element
+  comes from its first 100 direct children only. A later text change on a
+  child of the element still sets its text, as before. A child entry that is
+  not a dict, and a `childNodes` value that is not a list, are skipped.
+  Before, they stopped the analysis with an exception.
+- The session replay analyzer bounds the text that it copies from a
+  recording. Before, a crafted recording could make one analysis use memory
+  far beyond the size of the recording: a Selection event kept a full copy
+  of the node text for each of its ranges, and each action on an element
+  repeated the element's full label. A cut value ends with `…`. A
+  well-formed recording whose values are within the limits gives the same
+  output as before.
+  - A selection reads its first 10 ranges, and each selected text is cut at
+    200 characters. A final `…` marks the ranges that were not read.
+    `metadata["range_count"]` is still the full count.
+  - Each part of a DOM element label in `target_desc` and `description` is
+    cut at 200 characters: tag name, `aria-label`, `title`, `alt`, element
+    text, `placeholder`, `id`, input `type`, and link `href`.
+  - A `data-*` selector value in `metadata` is cut at 200 characters. An
+    element keeps its first 20 selectors, and a selector with a name over
+    200 characters is left out.
+  - A whole element description is cut at 1,000 characters. An element with
+    no label takes the description of its parent, and a deep chain of such
+    elements made each description longer than the one before.
+  - The typed text in an `Entered '…'` description is cut at 200
+    characters. `metadata["text_length"]` is still the full length.
+  - A console error message is cut at 2,048 characters.
+  - The page URL of an action, a page visit, and a console error is cut at
+    2,048 characters.
+  - A wireframe element role is cut at 50 characters, as a label already
+    was.
 
 ### Fixed
 
@@ -107,6 +143,10 @@ may include API changes.
   every other call does, instead of the raw `httpx` exception. `mp
   lookup-tables upload` and `mp lookup-tables download` print the one-line
   error for such a failure, not a traceback.
+- In a session replay analysis, a click on an element before the recording
+  adds that element no longer hides the element's label in later actions.
+  Before, the first lookup cached `element` as the description, and later
+  clicks kept it.
 
 ## 0.5.0 — 2026-11-18
 

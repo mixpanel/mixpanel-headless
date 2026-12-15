@@ -11,6 +11,10 @@ It also covers screenshot recordings (mobile, React Native, and Flutter):
 wireframe screens, the touch gesture state machine, screenshot clicks,
 recording-type detection, and input hardening.
 
+The last section covers the limits on recording-supplied text: selection
+ranges, node labels and descriptions, ``data-*`` selectors, page URLs, input
+text, and console messages.
+
 Most event streams are hand-built here. ``TestRealMobileFixtures`` loads
 the real replays in ``tests/fixtures/rrweb/`` and compares our output with
 the upstream analyzer's output in ``tests/fixtures/rrweb/upstream/``.
@@ -20,19 +24,31 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
+import tracemalloc
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, SupportsIndex
 
 import pytest
 
 from mixpanel_headless._internal.replays.rrweb_analyzer import (
+    MAX_DESCRIPTION_LENGTH,
+    MAX_LABEL_LENGTH,
+    MAX_MESSAGE_LENGTH,
+    MAX_SELECTION_RANGES,
+    MAX_SELECTION_TEXT,
+    MAX_SELECTOR_ATTRS,
+    MAX_URL_LENGTH,
     DOMTracker,
     EventAnalyzer,
     MarkdownReporter,
     MobileWireframeTracker,
     RrwebAnalyzer,
+    _clip,
     _event_timestamp,
     _render_markdown,
+    _selected_text,
     actions_contain_wireframes,
     analyze_events,
     detect_capture,
@@ -298,6 +314,19 @@ class TestDebouncing:
         # First scroll passes (last_scroll_time=0, gap > 1000); subsequent
         # within 1s are suppressed.
         assert len(scrolls) == 1
+
+    def test_selection_debounced(self) -> None:
+        """Selection events within the debounce window emit one action."""
+        events = [
+            _meta(1000, "/x"),
+            _selection(2000, 999, 999, start_offset=0, end_offset=5),
+            _selection(2400, 999, 999, start_offset=0, end_offset=5),
+            _selection(2800, 999, 999, start_offset=0, end_offset=5),
+            _selection(5000, 999, 999, start_offset=0, end_offset=5),
+        ]
+        result = RrwebAnalyzer().analyze(events)
+        selects = [a for a in result.actions if a.action == "select"]
+        assert [a.timestamp for a in selects] == [2000, 5000]
 
     def test_scroll_re_fires_after_gap(self) -> None:
         """A scroll more than 1s after the previous one re-fires."""
@@ -714,6 +743,53 @@ class TestDescriptionFallbacks:
 # =============================================================================
 
 
+_WIDE_CHILD_COUNT = 600_000
+"""Children of the wide node in the linear-time tests."""
+
+_WIDE_NODE_SECONDS = 10.0
+"""CPU time budget for the wide-node tests.
+
+A linear walk takes about 0.1 s locally and about 2 s on a slow CI runner
+with coverage. A queue that shifts the whole list takes about 20 s locally.
+"""
+
+
+class _CountingChildren(list[Any]):
+    """A child list that counts the entries that a walk reads from it."""
+
+    reads: int
+
+    def __init__(self, items: list[Any]) -> None:
+        """Store the entries and start the count at zero.
+
+        Args:
+            items: The child entries.
+        """
+        super().__init__(items)
+        self.reads = 0
+
+    def __iter__(self) -> Iterator[Any]:
+        """Yield each entry and count it."""
+        for item in super().__iter__():
+            self.reads += 1
+            yield item
+
+
+def _wide_div(node_id: int, children: list[Any]) -> dict[str, Any]:
+    """Build a div whose child list is the given list object.
+
+    Args:
+        node_id: The id of the div.
+        children: The child list, kept as the same object.
+
+    Returns:
+        The rrweb element node dict.
+    """
+    node = _element_node(node_id, "div")
+    node["childNodes"] = children
+    return node
+
+
 class TestDOMTrackerDirect:
     """Direct DOMTracker exercises beyond what analyzer integration covers."""
 
@@ -767,6 +843,263 @@ class TestDOMTrackerDirect:
         tracker.add_node(_element_node(1, "button", attributes={"id": "updated"}))
         assert len(tracker.nodes) == 2
         assert tracker.nodes[1]["attributes"]["id"] == "updated"
+
+    def test_description_cache_does_not_grow_for_unknown_node_ids(self) -> None:
+        """A lookup of a node id that the tracker does not hold caches nothing."""
+        tracker = DOMTracker()
+        tracker.add_node(_element_node(1, "div"))
+        for unknown_id in range(1000, 1500):
+            assert tracker.get_node_description(unknown_id) == "element"
+        assert not tracker._description_cache
+
+    def test_node_added_after_a_lookup_gets_its_own_description(self) -> None:
+        """A node that the recording adds after a lookup of its id is described."""
+        tracker = DOMTracker()
+        tracker.add_node(_element_node(1, "div"))
+        assert tracker.get_node_description(500) == "element"
+        tracker.add_node(
+            _element_node(500, "button", attributes={"aria-label": "Buy"}), 1
+        )
+        assert tracker.get_node_description(500) == 'button "Buy"'
+
+    def test_click_before_the_node_is_added_does_not_hide_its_label(self) -> None:
+        """A click on an id that a later mutation adds names the node after that."""
+        events = [
+            _meta(1_000, "https://example.com/"),
+            _full_snapshot(1_500, _document_root(_element_node(10, "div"))),
+            _click(2_000, 500),
+            _mutation(
+                3_000,
+                adds=[
+                    {
+                        "parentId": 10,
+                        "node": _element_node(
+                            500, "button", attributes={"aria-label": "Buy"}
+                        ),
+                    }
+                ],
+            ),
+            _click(5_000, 500),
+        ]
+        actions = RrwebAnalyzer().analyze(events).actions
+        clicks = [a for a in actions if a.action == "click"]
+        assert [a.description for a in clicks] == [
+            "Clicked element",
+            'Clicked button "Buy"',
+        ]
+
+    def test_snapshot_over_the_limit_keeps_the_first_nodes(self) -> None:
+        """A snapshot over the limit keeps exactly the limit, in walk order."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 10
+        children = [_element_node(node_id, "div") for node_id in range(2, 1002)]
+        tracker.add_node(_wide_div(1, children))
+        assert list(tracker.nodes) == list(range(1, 11))
+        assert tracker.reached_max_nodes
+
+    def test_walk_reads_no_more_children_than_the_limit(self) -> None:
+        """A walk stops to read a child list when the tracker has no more room."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 10
+        children = _CountingChildren(
+            [_element_node(node_id, "div") for node_id in range(2, 100_002)]
+        )
+        tracker.add_node(_wide_div(1, children))
+        assert children.reads == tracker.MAX_NODES - 1
+        assert len(tracker.nodes) == tracker.MAX_NODES
+
+    def test_queued_entries_count_against_the_room(self) -> None:
+        """Entries that wait in the queue use up room, so later lists are not read."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 10
+        first = _CountingChildren([_element_node(i, "div") for i in range(100, 200)])
+        second = _CountingChildren([_element_node(i, "div") for i in range(200, 300)])
+        tracker.add_node(_wide_div(1, [_wide_div(2, first), _wide_div(3, second)]))
+        assert (first.reads, second.reads) == (7, 0)
+        assert list(tracker.nodes) == [1, 2, 3, *range(100, 107)]
+
+    def test_snapshot_that_fits_the_limit_does_not_note_it(self) -> None:
+        """A snapshot of exactly the limit keeps every node and sets no flag."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 3
+        tracker.add_node(_wide_div(1, [_element_node(2, "a"), _element_node(3, "a")]))
+        assert list(tracker.nodes) == [1, 2, 3]
+        assert not tracker.reached_max_nodes
+
+    def test_entries_without_an_id_do_not_use_up_the_room(self) -> None:
+        """Child entries that the walk skips leave room for the nodes after them."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 4
+        inner = [_element_node(node_id, "div") for node_id in range(10, 20)]
+        tracker.add_node(_wide_div(1, [{}, {}, _wide_div(2, inner)]))
+        assert list(tracker.nodes) == [1, 2, 10, 11]
+
+    def test_no_child_is_read_once_the_limit_is_reached(self) -> None:
+        """At the limit, a walk updates a known node and reads none of its children."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 2
+        tracker.add_node(_element_node(1, "div"))
+        tracker.add_node(_element_node(2, "div"))
+        children = _CountingChildren([_element_node(3, "div")] * 100)
+        refreshed = _wide_div(1, children)
+        refreshed["attributes"] = {"aria-label": "Refreshed"}
+        tracker.add_node(refreshed)
+        assert children.reads == 0
+        assert tracker.nodes[1]["attributes"] == {"aria-label": "Refreshed"}
+        assert len(tracker.nodes) == 2
+
+    @pytest.mark.parametrize("junk", [5, "x", None, ["y"], 1.5, True])
+    def test_child_entry_that_is_not_a_dict_is_skipped(self, junk: Any) -> None:
+        """A child entry that is not a dict is skipped, and its siblings are kept."""
+        tracker = DOMTracker()
+        tracker.add_node(_wide_div(1, [junk, _element_node(2, "span"), junk]))
+        assert list(tracker.nodes) == [1, 2]
+
+    def test_interactive_text_reads_a_fixed_number_of_children(self) -> None:
+        """The text of a wide interactive element reads a fixed number of children."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 1
+        children = _CountingChildren([{"type": 3, "textContent": "x"}] * 100_000)
+        button = _element_node(1, "button")
+        button["childNodes"] = children
+        tracker.add_node(button)
+        assert children.reads == DOMTracker.MAX_TEXT_CHILDREN
+        assert tracker.nodes[1]["text"] == " ".join("x" * DOMTracker.MAX_TEXT_CHILDREN)
+
+    def test_known_button_at_the_limit_keeps_its_text(self) -> None:
+        """At the limit, a known button keeps its text and reads few children."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 2
+        tracker.add_node(_element_node(1, "button", text="Buy"))
+        assert len(tracker.nodes) == 2
+        children = _CountingChildren(
+            [{"type": 3, "textContent": "Buy"}, *([{}] * 100_000)]
+        )
+        button = _element_node(1, "button")
+        button["childNodes"] = children
+        tracker.add_node(button)
+        assert children.reads == DOMTracker.MAX_TEXT_CHILDREN
+        assert tracker.get_node_description(1) == 'button "Buy"'
+
+    @pytest.mark.parametrize(
+        ("index", "text"),
+        [(DOMTracker.MAX_TEXT_CHILDREN - 1, "Go"), (DOMTracker.MAX_TEXT_CHILDREN, "")],
+    )
+    def test_interactive_text_stops_at_the_child_cap(
+        self, index: int, text: str
+    ) -> None:
+        """A text child at the last read position counts; one after it does not.
+
+        The text child has an id, so the walk reaches it after the element.
+        A text child past the cap must not name the element from there.
+        """
+        tracker = DOMTracker()
+        button = _element_node(1, "button")
+        button["childNodes"] = [
+            *([{}] * index),
+            {"id": 500, "type": 3, "textContent": "Go"},
+        ]
+        tracker.add_node(button)
+        assert tracker.nodes[500]["text"] == "Go"
+        assert tracker.nodes[1]["text"] == text
+
+    @pytest.mark.parametrize("remove_earlier_child", [False, True])
+    def test_text_change_past_the_child_cap_names_the_element(
+        self, remove_earlier_child: bool
+    ) -> None:
+        """A text mutation names the element, also for a child past the cap.
+
+        The tracker keeps no child order. After the removal of an earlier
+        child, a child that the walk found past the cap can be inside it, so
+        a text mutation names the element for each child position.
+        """
+        tracker = DOMTracker()
+        button = _element_node(1, "button")
+        button["childNodes"] = [
+            *(
+                _element_node(100 + i, "span")
+                for i in range(DOMTracker.MAX_TEXT_CHILDREN)
+            ),
+            {"id": 500, "type": 3, "textContent": " "},
+        ]
+        tracker.add_node(button)
+        assert tracker.nodes[1]["text"] == ""
+        if remove_earlier_child:
+            tracker.remove_node(100)
+        tracker.update_text(500, "New")
+        assert tracker.nodes[500]["text"] == "New"
+        assert tracker.get_node_description(1) == 'button "New"'
+
+    @pytest.mark.parametrize("junk", [5, "x", None, ["y"]])
+    def test_interactive_text_skips_entries_that_are_not_dicts(self, junk: Any) -> None:
+        """The text of an interactive element skips child entries that are not dicts."""
+        tracker = DOMTracker()
+        button = _element_node(1, "button", text="Go")
+        button["childNodes"].insert(0, junk)
+        tracker.add_node(button)
+        assert tracker.get_node_description(1) == 'button "Go"'
+
+    @pytest.mark.parametrize("tag", ["div", "button"])
+    @pytest.mark.parametrize("child_nodes", [5, "abc", {"id": 9}, None, 1.5])
+    def test_child_list_that_is_not_a_list_is_ignored(
+        self, tag: str, child_nodes: Any
+    ) -> None:
+        """A ``childNodes`` value that is not a list gives no children."""
+        tracker = DOMTracker()
+        node = _element_node(1, tag)
+        node["childNodes"] = child_nodes
+        tracker.add_node(node)
+        assert list(tracker.nodes) == [1]
+
+    @pytest.mark.parametrize("junk", [5, "x", None, ["y"]])
+    def test_root_that_is_not_a_dict_is_skipped(self, junk: Any) -> None:
+        """A root entry that is not a dict adds nothing."""
+        tracker = DOMTracker()
+        tracker.add_node(junk)
+        assert not tracker.nodes
+
+    def test_snapshot_with_junk_children_is_analyzed(self) -> None:
+        """Junk child entries do not stop an analysis or change its output."""
+        clean = _element_node(10, "button", text="Buy")
+        junk = _element_node(10, "button", text="Buy")
+        junk["childNodes"] = [7, *junk["childNodes"], None, "x"]
+        outputs = [
+            analyze_events(
+                [
+                    _meta(1_000, "https://example.com/"),
+                    _full_snapshot(1_500, _document_root(button)),
+                    _click(2_000, 10),
+                ]
+            )
+            for button in (clean, junk)
+        ]
+        assert outputs[0] == outputs[1]
+        assert outputs[1].endswith('Clicked button "Buy"')
+
+    @pytest.mark.parametrize("path", ["full_snapshot", "mutation"])
+    def test_wide_node_finishes_in_linear_time(
+        self, path: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A node with a very large child list finishes within a small time budget.
+
+        The children are references to one empty dict, so the payload is
+        about three bytes of JSON for each child. The node limit is raised
+        for this test, so the walk queues every child. A queue that removes
+        its first entry by a shift of the whole list takes far longer.
+        """
+        monkeypatch.setattr(DOMTracker, "MAX_NODES", 2 * _WIDE_CHILD_COUNT)
+        wide = _element_node(10, "div")
+        wide["childNodes"] = [{}] * _WIDE_CHILD_COUNT
+        if path == "full_snapshot":
+            events = [_full_snapshot(1_000, _document_root(wide))]
+        else:
+            events = [
+                _full_snapshot(1_000, _document_root()),
+                _mutation(2_000, adds=[{"parentId": 3, "node": wide}]),
+            ]
+        start = time.process_time()
+        analyze_events(events)
+        assert time.process_time() - start < _WIDE_NODE_SECONDS
 
 
 # =============================================================================
@@ -1741,6 +2074,23 @@ class TestWireframeTrackerLimits:
         """Label and role whitespace is stripped."""
         result = analyze_events([_wireframe(1000, _el(" button ", "  Go  "))])
         assert result == "1: Wireframe: button:Go"
+
+    def test_long_role_is_cut(self) -> None:
+        """A role over 50 characters is cut and gets an ellipsis, as a label is."""
+        result = analyze_events([_wireframe(1000, _el("r" * 60, "Go"))])
+        assert result == f"1: Wireframe: {'r' * 50}…:Go"
+
+    def test_tap_target_carries_the_cut_role(self) -> None:
+        """A tap on an element with a long role repeats the cut role only."""
+        tap = _only_action(
+            [
+                _wireframe(1000, _el("r" * 60, "Go", bounds=(10, 10, 100, 40))),
+                *_touch(2000, x=50, y=30),
+            ],
+            "touch_start",
+        )
+        assert tap.target_desc == f"{'r' * 50}…:Go"
+        assert tap.metadata["hit"]["role"] == "r" * 50 + "…"
 
 
 class TestWireframeHardening:
@@ -3111,3 +3461,871 @@ class TestFlushArmsAfterScreens:
             "1: Wireframe: A\n2: Tapped at (10, 20)\n2: Wireframe: B\n"
             "2: Wireframe: C\n2: Wireframe: D\n2: Tapped at (10, 20)"
         )
+
+
+# =============================================================================
+# Limits on recording-supplied text
+# =============================================================================
+#
+# A recording controls its text nodes, attribute values, page URLs, and
+# selection ranges. The caps keep the cost of an analysis in proportion to
+# the size of the recording. Without them, the output grows with the product
+# of an event count and a text length.
+
+_TEXT_CHILD = 1000
+"""Factor of a text child id: ``_element_node`` uses ``node_id * 1000``."""
+
+_PARAGRAPH_TEXT = 60 * _TEXT_CHILD
+"""The id of the text node in :func:`_paragraph_snapshot`."""
+
+_LONG_VALUE = "v" * 5_000
+"""A label value far over the label cap."""
+
+_CUT_VALUE = "v" * MAX_LABEL_LENGTH + "…"
+"""What :data:`_LONG_VALUE` becomes after the cut."""
+
+
+class _CountingText(str):
+    """A ``str`` that records the length of every slice read from it."""
+
+    reads: list[int]
+
+    def __new__(cls, value: str) -> _CountingText:
+        """Create the text with an empty read log.
+
+        Args:
+            value: The text content.
+
+        Returns:
+            The new instance.
+        """
+        instance = super().__new__(cls, value)
+        instance.reads = []
+        return instance
+
+    def __getitem__(self, key: SupportsIndex | slice) -> str:
+        """Read an index or a slice and log the length of the result.
+
+        Args:
+            key: The index or the slice.
+
+        Returns:
+            The plain ``str`` result.
+        """
+        result = super().__getitem__(key)
+        self.reads.append(len(result))
+        return result
+
+
+def _range(
+    node_id: int, start_offset: Any = 0, end_offset: Any = None
+) -> dict[str, Any]:
+    """Build one selection range that starts and ends in one node.
+
+    Args:
+        node_id: The node that holds both ends of the range.
+        start_offset: The raw ``startOffset`` value.
+        end_offset: The raw ``endOffset`` value. None is an open end.
+
+    Returns:
+        The range dict as rrweb sends it.
+    """
+    return {
+        "start": node_id,
+        "end": node_id,
+        "startOffset": start_offset,
+        "endOffset": end_offset,
+    }
+
+
+def _ranges_event(ts: int, ranges: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build a Selection event (source 14) from an explicit range list.
+
+    Args:
+        ts: Unix ms timestamp.
+        ranges: The selection ranges.
+
+    Returns:
+        The rrweb IncrementalSnapshot event dict.
+    """
+    return {"type": 3, "data": {"source": 14, "ranges": ranges}, "timestamp": ts}
+
+
+def _paragraph_snapshot(text: str) -> dict[str, Any]:
+    """Build a FullSnapshot with one ``p`` element that holds one text node.
+
+    Args:
+        text: The content of the text node, whose id is
+            :data:`_PARAGRAPH_TEXT`.
+
+    Returns:
+        The rrweb FullSnapshot event dict.
+    """
+    return _full_snapshot(1500, _document_root(_element_node(60, "p", text=text)))
+
+
+def _select_action(text: str, ranges: list[dict[str, Any]]) -> UserAction:
+    """Analyze one text node plus one Selection event.
+
+    Args:
+        text: The content of the text node.
+        ranges: The ranges of the Selection event.
+
+    Returns:
+        The one ``select`` action.
+    """
+    return _only_action(
+        [_paragraph_snapshot(text), _ranges_event(3000, ranges)], "select"
+    )
+
+
+def _bare_node(
+    node_id: int, tag: str, attributes: dict[str, Any], *children: dict[str, Any]
+) -> dict[str, Any]:
+    """Build an element node whose attribute values can have any type.
+
+    Args:
+        node_id: The rrweb node id.
+        tag: The tag name.
+        attributes: The raw attribute map.
+        *children: The child nodes.
+
+    Returns:
+        The rrweb element node dict.
+    """
+    return {
+        "id": node_id,
+        "type": 2,
+        "tagName": tag,
+        "attributes": attributes,
+        "childNodes": list(children),
+    }
+
+
+def _click_action(
+    node: dict[str, Any], *changes: dict[str, Any], node_id: int = 200
+) -> UserAction:
+    """Snapshot one node, apply later events, and click a node.
+
+    Args:
+        node: The element node to put in the snapshot.
+        *changes: Events between the snapshot and the click.
+        node_id: The id of the click target.
+
+    Returns:
+        The one ``click`` action.
+    """
+    events = [
+        _full_snapshot(1500, _document_root(node)),
+        *changes,
+        _click(5000, node_id),
+    ]
+    return _only_action(events, "click")
+
+
+def _selectors(action: UserAction) -> dict[str, Any]:
+    """Return the ``data-*`` entries of an action's metadata, in order.
+
+    Args:
+        action: The action to read.
+
+    Returns:
+        The ``{name: value}`` map of the selector entries.
+    """
+    return {k: v for k, v in action.metadata.items() if k.startswith("data-")}
+
+
+def _alternate_click_stream(label_length: int, clicks: int) -> list[dict[str, Any]]:
+    """Build two labeled elements and alternate clicks between them.
+
+    The two elements have different tags, so consecutive timeline lines
+    differ and the markdown collapse does not merge them.
+
+    Args:
+        label_length: The length of the ``aria-label`` of both elements.
+        clicks: The number of click events.
+
+    Returns:
+        The rrweb stream.
+    """
+    label = "L" * label_length
+    root = _document_root(
+        _element_node(40, "button", attributes={"aria-label": label}),
+        _element_node(41, "a", attributes={"aria-label": label}),
+    )
+    return [
+        _meta(1000, "https://example.com/x"),
+        _full_snapshot(1500, root),
+        *(_click(2000 + i, 40 + i % 2) for i in range(clicks)),
+    ]
+
+
+def _output_size(events: list[dict[str, Any]]) -> int:
+    """Return the size of the text that an analysis produces.
+
+    Args:
+        events: An rrweb stream.
+
+    Returns:
+        The character count of every description and target, plus the
+        markdown timeline.
+    """
+    result = RrwebAnalyzer().analyze(events)
+    per_action = sum(len(a.description) + len(a.target_desc) for a in result.actions)
+    return per_action + len(result.markdown_summary)
+
+
+def _added_peak_memory(events: list[dict[str, Any]]) -> int:
+    """Return the peak bytes that one analysis adds.
+
+    The events exist before the measurement starts, so the result counts
+    only what the analyzer allocates, the returned result included.
+
+    Args:
+        events: An rrweb stream.
+
+    Returns:
+        The peak traced bytes above the level at the start.
+    """
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before, _ = tracemalloc.get_traced_memory()
+        RrwebAnalyzer().analyze(events)
+        _, peak = tracemalloc.get_traced_memory()
+        return peak - before
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
+class TestDocumentedLimits:
+    """The cap values that the guide and the changelog state."""
+
+    def test_cap_values_match_the_documentation(self) -> None:
+        """A change of a cap value must also change the guide and the changelog."""
+        assert MAX_LABEL_LENGTH == 200
+        assert MAX_DESCRIPTION_LENGTH == 1000
+        assert MAX_URL_LENGTH == 2048
+        assert MAX_MESSAGE_LENGTH == 2048
+        assert MAX_SELECTOR_ATTRS == 20
+        assert MAX_SELECTION_RANGES == 10
+        assert MAX_SELECTION_TEXT == 200
+        assert DOMTracker.MAX_NODES == 50_000
+        assert DOMTracker.MAX_TEXT_CHILDREN == 100
+
+
+class TestClip:
+    """``_clip`` returns the text form of a value, cut at a limit."""
+
+    @pytest.mark.parametrize(
+        "value,limit,expected",
+        [
+            ("abc", 5, "abc"),
+            ("abcde", 5, "abcde"),
+            ("abcdef", 5, "abcde…"),
+            ("", 5, ""),
+            (12, 5, "12"),
+            (1234567, 5, "12345…"),
+            (True, 5, "True"),
+            (1.5, 5, "1.5"),
+            ([1, 2, 3], 4, "[1, …"),
+        ],
+    )
+    def test_clip(self, value: Any, limit: int, expected: str) -> None:
+        """A value at or under the limit is whole; a longer one gets an ellipsis."""
+        assert _clip(value, limit) == expected
+
+
+class TestSelectionLimits:
+    """One Selection event costs a fixed amount of work and of output."""
+
+    def test_short_selection_is_whole(self) -> None:
+        """A range under the cap gives the exact selected text."""
+        select = _select_action(
+            "hello world from acme", [_range(_PARAGRAPH_TEXT, 6, 11)]
+        )
+        assert select.description == "Selected 'world'"
+        assert select.target_desc == "(selection)"
+        assert select.metadata == {"range_count": 1}
+
+    @pytest.mark.parametrize(
+        "start,end,expected",
+        [
+            (0, None, "Selected 'hello world'"),
+            (None, 5, "Selected 'hello'"),
+            (-5, None, "Selected 'world'"),
+            (6, -2, "Selected 'wor'"),
+            (3, 100, "Selected 'lo world'"),
+            (True, 4, "Selected 'ell'"),
+            (5, 6, "Selected text"),
+            (8, 2, "Selected text"),
+            (50, 60, "Selected text"),
+        ],
+    )
+    def test_offsets_keep_the_slice_rules(
+        self, start: Any, end: Any, expected: str
+    ) -> None:
+        """None is an open end, a negative offset counts from the end."""
+        select = _select_action("hello world", [_range(_PARAGRAPH_TEXT, start, end)])
+        assert select.description == expected
+
+    def test_range_without_offsets_selects_nothing(self) -> None:
+        """Absent offsets default to 0, which is an empty range."""
+        ranges = [{"start": _PARAGRAPH_TEXT, "end": _PARAGRAPH_TEXT}]
+        select = _select_action("hello world", ranges)
+        assert select.description == "Selected text"
+
+    def test_text_at_the_cap_is_whole(self) -> None:
+        """A selected text of exactly the cap has no ellipsis."""
+        text = "x" * MAX_SELECTION_TEXT
+        select = _select_action(
+            text + "tail", [_range(_PARAGRAPH_TEXT, 0, MAX_SELECTION_TEXT)]
+        )
+        assert select.description == f"Selected '{text}'"
+
+    def test_text_over_the_cap_is_cut(self) -> None:
+        """One character over the cap gives the cut and an ellipsis."""
+        text = "x" * (MAX_SELECTION_TEXT + 1)
+        select = _select_action(
+            text, [_range(_PARAGRAPH_TEXT, 0, MAX_SELECTION_TEXT + 1)]
+        )
+        assert select.description == f"Selected '{'x' * MAX_SELECTION_TEXT}…'"
+
+    def test_open_ended_range_on_a_large_node_is_cut(self) -> None:
+        """A null ``endOffset`` on a large node gives the cap, not the whole node."""
+        select = _select_action("x" * 20_000, [_range(_PARAGRAPH_TEXT, 0, None)])
+        assert select.description == f"Selected '{'x' * MAX_SELECTION_TEXT}…'"
+
+    def test_cut_starts_at_the_range_start(self) -> None:
+        """The kept text is the first characters of the range, not of the node."""
+        text = "a" * 300 + "b" * 300
+        select = _select_action(text, [_range(_PARAGRAPH_TEXT, 250, None)])
+        kept = "a" * 50 + "b" * (MAX_SELECTION_TEXT - 50)
+        assert select.description == f"Selected '{kept}…'"
+
+    def test_cut_text_is_stripped(self) -> None:
+        """Whitespace at the cut is stripped before the ellipsis."""
+        text = "ab" + " " * 500 + "cd"
+        select = _select_action(text, [_range(_PARAGRAPH_TEXT, 0, None)])
+        assert select.description == "Selected 'ab…'"
+
+    def test_long_range_with_a_blank_start_gives_no_text(self) -> None:
+        """A long range whose first characters are all blank gives no text."""
+        text = "a" + " " * 500 + "b"
+        select = _select_action(text, [_range(_PARAGRAPH_TEXT, 1, None)])
+        assert select.description == "Selected text"
+
+    def test_selection_far_into_a_long_node_still_reads(self) -> None:
+        """The tracker keeps the whole node text, so a late offset works."""
+        text = "a" * 5_000 + "needle" + "b" * 5_000
+        select = _select_action(text, [_range(_PARAGRAPH_TEXT, 5_000, 5_006)])
+        assert select.description == "Selected 'needle'"
+
+    @pytest.mark.parametrize("start", [-500, -(10**30)])
+    def test_long_range_with_a_start_before_the_text(self, start: int) -> None:
+        """A start offset before the text begins the cut at the first character."""
+        text = "a" * 150 + "b" * 150
+        select = _select_action(text, [_range(_PARAGRAPH_TEXT, start, None)])
+        kept = "a" * 150 + "b" * (MAX_SELECTION_TEXT - 150)
+        assert select.description == f"Selected '{kept}…'"
+
+    @pytest.mark.parametrize("offset", [1.5, "3", [1]])
+    def test_offset_that_is_not_an_integer_raises(self, offset: Any) -> None:
+        """A float, string, or list offset raises, as a plain slice does."""
+        with pytest.raises(TypeError):
+            _selected_text("hello world", offset, None)
+        with pytest.raises(TypeError):
+            _selected_text("hello world", 0, offset)
+
+    def test_only_the_first_ranges_are_read(self) -> None:
+        """Ranges past the cap are not read; a final ellipsis marks them."""
+        words = [f"w{i:02d}" for i in range(25)]
+        ranges = [_range(_PARAGRAPH_TEXT, i * 4, i * 4 + 3) for i in range(25)]
+        select = _select_action(" ".join(words), ranges)
+        kept = " ... ".join(words[:MAX_SELECTION_RANGES])
+        assert select.description == f"Selected '{kept} ... …'"
+        assert select.metadata == {"range_count": 25}
+
+    def test_range_count_at_the_cap_has_no_omission_mark(self) -> None:
+        """Exactly the cap of ranges gives every text and no final ellipsis."""
+        words = [f"w{i:02d}" for i in range(MAX_SELECTION_RANGES)]
+        ranges = [
+            _range(_PARAGRAPH_TEXT, i * 4, i * 4 + 3)
+            for i in range(MAX_SELECTION_RANGES)
+        ]
+        select = _select_action(" ".join(words), ranges)
+        assert select.description == f"Selected '{' ... '.join(words)}'"
+
+    def test_text_only_past_the_range_cap_falls_back(self) -> None:
+        """When no read range has text, the description is the fallback."""
+        ranges = [_range(999, 0, 5)] * MAX_SELECTION_RANGES
+        ranges.append(_range(_PARAGRAPH_TEXT, 0, 5))
+        select = _select_action("hello world", ranges)
+        assert select.description == "Selected text"
+        assert select.metadata == {"range_count": MAX_SELECTION_RANGES + 1}
+
+    def test_many_open_ended_ranges_give_a_bounded_description(self) -> None:
+        """A long range list on a large node gives the capped texts only."""
+        ranges = [_range(_PARAGRAPH_TEXT, 0, None) for _ in range(1_000)]
+        select = _select_action("x" * 20_000, ranges)
+        piece = "x" * MAX_SELECTION_TEXT + "…"
+        pieces = [piece] * MAX_SELECTION_RANGES + ["…"]
+        assert select.description == f"Selected '{' ... '.join(pieces)}'"
+        assert select.metadata == {"range_count": 1_000}
+
+    def test_a_range_reads_no_more_than_the_cap(self) -> None:
+        """Each range reads a slice of at most the cap from the node text."""
+        text = _CountingText("x" * 100_000)
+        tracker = DOMTracker()
+        tracker.nodes[7] = {"type": 3, "parent_id": None, "text": text}
+        analyzer = EventAnalyzer(tracker)
+        analyzer.process_event(_ranges_event(3000, [_range(7, 0, None)] * 50))
+        assert 0 < len(text.reads) <= MAX_SELECTION_RANGES
+        assert max(text.reads) <= MAX_SELECTION_TEXT
+
+    def test_many_selection_events_each_add_a_bounded_line(self) -> None:
+        """Selection events past the debounce window each add one capped line."""
+        events = [_paragraph_snapshot("x" * 20_000)]
+        events.extend(
+            _ranges_event(3000 + i * 2000, [_range(_PARAGRAPH_TEXT, 0, None)])
+            for i in range(200)
+        )
+        result = RrwebAnalyzer().analyze(events)
+        selects = [a for a in result.actions if a.action == "select"]
+        assert len(selects) == 200
+        expected = f"Selected '{'x' * MAX_SELECTION_TEXT}…'"
+        assert all(a.description == expected for a in selects)
+
+    def test_memory_stays_under_the_payload_size(self) -> None:
+        """A large text node plus many open-ended ranges adds little memory.
+
+        Before the caps, each range kept a full copy of the node text, so
+        this stream held about 1,000 copies of a 100,000-character text.
+        """
+        ranges = [_range(_PARAGRAPH_TEXT, 0, None) for _ in range(1_000)]
+        events = [_paragraph_snapshot("x" * 100_000), _ranges_event(3000, ranges)]
+        payload = len(json.dumps(events))
+        assert _added_peak_memory(events) < payload
+
+
+_LABEL_SOURCES = [
+    ("aria-label", 'button "{}"'),
+    ("title", 'button "{}"'),
+    ("alt", 'button alt="{}"'),
+    ("text", 'button "{}"'),
+    ("placeholder", 'button placeholder="{}"'),
+    ("id", "button #{}"),
+]
+"""Each label source of a node description, with the description it gives."""
+
+
+def _labeled_button(source: str, value: str) -> dict[str, Any]:
+    """Build a button (id 200) that gets its label from one source.
+
+    Args:
+        source: An attribute name, or ``"text"`` for a text child.
+        value: The label value.
+
+    Returns:
+        The rrweb element node dict.
+    """
+    if source == "text":
+        return _element_node(200, "button", text=value)
+    return _element_node(200, "button", attributes={source: value})
+
+
+class TestDescriptionLimits:
+    """Recording text in a node description is cut at the label cap."""
+
+    @pytest.mark.parametrize("source,template", _LABEL_SOURCES)
+    def test_long_value_is_cut(self, source: str, template: str) -> None:
+        """Each label source over the cap is cut and gets an ellipsis."""
+        click = _click_action(_labeled_button(source, _LONG_VALUE))
+        assert click.target_desc == template.format(_CUT_VALUE)
+        assert click.description == f"Clicked {click.target_desc}"
+
+    @pytest.mark.parametrize("source,template", _LABEL_SOURCES)
+    def test_value_at_the_cap_is_whole(self, source: str, template: str) -> None:
+        """A value of exactly the cap has no ellipsis."""
+        value = "v" * MAX_LABEL_LENGTH
+        click = _click_action(_labeled_button(source, value))
+        assert click.target_desc == template.format(value)
+
+    def test_long_tag_name_is_cut(self) -> None:
+        """A tag name over the cap is cut."""
+        tag = "x-" + "a" * 5_000
+        node = _element_node(200, tag, attributes={"aria-label": "Go"})
+        click = _click_action(node)
+        assert click.target_desc == f'{tag[:MAX_LABEL_LENGTH]}… "Go"'
+
+    def test_long_input_type_is_cut(self) -> None:
+        """An input ``type`` over the cap is cut."""
+        node = _element_node(
+            200, "input", attributes={"type": _LONG_VALUE, "id": "email"}
+        )
+        click = _click_action(node)
+        assert click.target_desc == f"input #email type={_CUT_VALUE}"
+
+    def test_long_link_path_is_cut(self) -> None:
+        """A link ``href`` over the cap gives a cut path."""
+        href = "https://example.com/" + "p" * 5_000
+        node = _element_node(200, "a", attributes={"href": href}, text="Docs")
+        click = _click_action(node)
+        path = href[:MAX_LABEL_LENGTH].removeprefix("https://example.com")
+        assert click.target_desc == f'a "Docs" to {path}…'
+
+    def test_link_with_a_long_query_keeps_its_path(self) -> None:
+        """The cut lands in the query string, so the path stays whole."""
+        href = "https://example.com/docs/intro?q=" + "x" * 5_000
+        node = _element_node(200, "a", attributes={"href": href}, text="Docs")
+        click = _click_action(node)
+        assert click.target_desc == 'a "Docs" to /docs/intro'
+
+    def test_text_mutation_is_cut(self) -> None:
+        """Text that arrives in a mutation is cut in the description."""
+        node = _element_node(200, "button", text="Go")
+        change = _mutation(
+            2000, texts=[{"id": 200 * _TEXT_CHILD, "value": _LONG_VALUE}]
+        )
+        click = _click_action(node, change)
+        assert click.target_desc == f'button "{_CUT_VALUE}"'
+
+    def test_attribute_mutation_is_cut(self) -> None:
+        """An attribute value that arrives in a mutation is cut."""
+        node = _element_node(200, "button", attributes={"aria-label": "Go"})
+        change = _mutation(
+            2000,
+            attributes=[{"id": 200, "attributes": {"aria-label": _LONG_VALUE}}],
+        )
+        click = _click_action(node, change)
+        assert click.target_desc == f'button "{_CUT_VALUE}"'
+
+    def test_ancestor_context_is_cut(self) -> None:
+        """A description that falls back to an ancestor uses the cut label."""
+        span = _element_node(201, "span")
+        button = _element_node(
+            200, "button", attributes={"aria-label": _LONG_VALUE}, children=[span]
+        )
+        click = _click_action(button, node_id=201)
+        assert click.target_desc == f'span in button "{_CUT_VALUE}"'
+
+    def test_ancestor_chain_is_cut(self) -> None:
+        """Nested unlabeled elements, clicked from the outside in, stay bounded.
+
+        An ancestor fallback reuses the cached description of its parent,
+        which can be an ancestor fallback too. Without a cap, the description
+        of a node grows with its depth.
+        """
+        depth = 400
+        adds = [
+            {"parentId": 100 + i, "node": _element_node(101 + i, "div")}
+            for i in range(depth)
+        ]
+        events = [
+            _full_snapshot(1500, _document_root(_element_node(100, "div"))),
+            _mutation(2000, adds=adds),
+            *(_click(3000 + i, 100 + i) for i in range(depth + 1)),
+        ]
+        result = RrwebAnalyzer().analyze(events)
+        targets = [a.target_desc for a in result.actions if a.action == "click"]
+        assert targets[:3] == ["element", "div in element", "div in div in element"]
+        assert len(targets) == depth + 1
+        assert max(len(target) for target in targets) == MAX_DESCRIPTION_LENGTH + 1
+        assert targets[-1] == ("div in " * depth)[:MAX_DESCRIPTION_LENGTH] + "…"
+
+    def test_parent_cycle_is_cut(self) -> None:
+        """Two nodes that name each other as parent do not grow without bound.
+
+        Each attribute mutation drops the cached description of one node, and
+        the next click builds it again from the other node's description.
+        """
+        adds = [
+            {"parentId": 301, "node": _element_node(300, "div")},
+            {"parentId": 300, "node": _element_node(301, "div")},
+        ]
+        events = [_mutation(1500, adds=adds)]
+        for i in range(600):
+            node_id = 300 + i % 2
+            change = [{"id": node_id, "attributes": {"class": "c"}}]
+            events.append(_mutation(2000 + 2 * i, attributes=change))
+            events.append(_click(2001 + 2 * i, node_id))
+        result = RrwebAnalyzer().analyze(events)
+        targets = [a.target_desc for a in result.actions if a.action == "click"]
+        assert targets[:3] == ["element", "div in element", "div in div in element"]
+        assert len(targets) == 600
+        assert max(len(target) for target in targets) == MAX_DESCRIPTION_LENGTH + 1
+
+    @pytest.mark.parametrize("value", [0, False, [], {}, None, "", "  ", "none"])
+    def test_blank_text_content_stores_no_text(self, value: Any) -> None:
+        """A text content that is falsy or blank gives the node no text."""
+        tracker = DOMTracker()
+        tracker.add_node({"id": 201, "type": 3, "textContent": value})
+        assert "text" not in tracker.nodes[201]
+
+    def test_long_non_string_attribute_mutation_is_cut(self) -> None:
+        """A long mutation value that is not a string is cut in its text form."""
+        value = list(range(2_000))
+        node = _element_node(200, "button", attributes={"aria-label": "Go"})
+        change = _mutation(
+            2000, attributes=[{"id": 200, "attributes": {"aria-label": value}}]
+        )
+        click = _click_action(node, change)
+        assert click.target_desc == f'button "{str(value)[:MAX_LABEL_LENGTH]}…"'
+
+    def test_text_node_description_is_cut(self) -> None:
+        """A click whose target is a text node cuts the node text."""
+        node = _element_node(200, "p", text=_LONG_VALUE)
+        click = _click_action(node, node_id=200 * _TEXT_CHILD)
+        assert click.target_desc == f'element "{_CUT_VALUE}"'
+
+    @pytest.mark.parametrize(
+        "value,expected", [(5, "#5"), (True, "#True"), (1.5, "#1.5")]
+    )
+    def test_short_non_string_value_keeps_its_text_form(
+        self, value: Any, expected: str
+    ) -> None:
+        """A short value that is not a string renders as before."""
+        click = _click_action(_bare_node(200, "button", {"id": value}))
+        assert click.target_desc == f"button {expected}"
+
+    def test_long_non_string_value_is_cut(self) -> None:
+        """A long attribute value that is not a string is cut in its text form."""
+        value = list(range(2_000))
+        click = _click_action(_bare_node(200, "button", {"aria-label": value}))
+        assert click.target_desc == f'button "{str(value)[:MAX_LABEL_LENGTH]}…"'
+
+    def test_long_non_string_text_is_cut(self) -> None:
+        """A long text content that is not a string is cut in its text form."""
+        value = list(range(2_000))
+        text_node = {"id": 201, "type": 3, "textContent": value}
+        click = _click_action(_bare_node(200, "p", {}, text_node), node_id=201)
+        assert click.target_desc == f'element "{str(value)[:MAX_LABEL_LENGTH]}…"'
+
+    def test_non_string_text_is_stored_in_its_cut_text_form(self) -> None:
+        """Text that is not a string has no offsets, so the tracker stores the cut."""
+        value = list(range(2_000))
+        cut = str(value)[:MAX_LABEL_LENGTH] + "…"
+        tracker = DOMTracker()
+        tracker.add_node({"id": 201, "type": 3, "textContent": value})
+        assert tracker.nodes[201]["text"] == cut
+        changed: Any = value[::-1]
+        tracker.update_text(201, changed)
+        assert tracker.nodes[201]["text"] == str(changed)[:MAX_LABEL_LENGTH] + "…"
+
+    def test_string_text_is_stored_whole(self) -> None:
+        """String text keeps its full length, because selection offsets use it."""
+        tracker = DOMTracker()
+        tracker.add_node({"id": 201, "type": 3, "textContent": _LONG_VALUE})
+        assert tracker.nodes[201]["text"] == _LONG_VALUE
+        tracker.update_text(201, _LONG_VALUE + "!")
+        assert tracker.nodes[201]["text"] == _LONG_VALUE + "!"
+
+    def test_long_non_string_text_mutation_is_cut(self) -> None:
+        """A long mutation text that is not a string is cut in its text form."""
+        value = list(range(2_000))
+        node = _element_node(200, "p", text="Go")
+        change = _mutation(2000, texts=[{"id": 200 * _TEXT_CHILD, "value": value}])
+        click = _click_action(node, change, node_id=200 * _TEXT_CHILD)
+        assert click.target_desc == f'element "{str(value)[:MAX_LABEL_LENGTH]}…"'
+
+
+class TestOutputGrowth:
+    """The output grows with the event count, not with a label length."""
+
+    def test_output_size_does_not_depend_on_the_label_length(self) -> None:
+        """Past the cap, a longer label adds nothing to the output."""
+        long_label = _output_size(_alternate_click_stream(100_000, 200))
+        short_label = _output_size(_alternate_click_stream(1_000, 200))
+        assert long_label == short_label
+
+    def test_output_size_is_linear_in_the_click_count(self) -> None:
+        """Each 100 more clicks on a long label add the same amount of output."""
+        sizes = [
+            _output_size(_alternate_click_stream(100_000, clicks))
+            for clicks in (100, 200, 300)
+        ]
+        assert sizes[2] - sizes[1] == sizes[1] - sizes[0]
+
+    def test_each_description_has_a_fixed_bound(self) -> None:
+        """No action of a long-label stream is longer than a few capped parts."""
+        result = RrwebAnalyzer().analyze(_alternate_click_stream(100_000, 50))
+        clicks = [a for a in result.actions if a.action == "click"]
+        assert len(clicks) == 50
+        bound = MAX_LABEL_LENGTH + len('Clicked button "…"')
+        assert all(len(a.description) <= bound for a in clicks)
+
+    def test_memory_does_not_depend_on_the_label_length(self) -> None:
+        """Many clicks on a long label add about the memory of a short label.
+
+        Before the caps, each click kept its own copy of the label in its
+        description, so 500 clicks on a 100,000-character label held about
+        50 MB.
+        """
+        long_label = _added_peak_memory(_alternate_click_stream(100_000, 500))
+        short_label = _added_peak_memory(_alternate_click_stream(MAX_LABEL_LENGTH, 500))
+        assert long_label < 2 * short_label
+
+
+class TestSelectorLimits:
+    """The ``data-*`` selectors of a node are capped in size and in count."""
+
+    def test_long_selector_value_is_cut(self) -> None:
+        """A selector value over the cap is cut and gets an ellipsis."""
+        node = _element_node(
+            200, "button", attributes={"id": "go", "data-testid": _LONG_VALUE}
+        )
+        assert _selectors(_click_action(node)) == {"data-testid": _CUT_VALUE}
+
+    def test_selector_with_a_long_name_is_dropped(self) -> None:
+        """A selector whose name is over the cap is not kept."""
+        attributes = {"id": "go", "data-" + "n" * 5_000: "x", "data-testid": "go"}
+        node = _element_node(200, "button", attributes=attributes)
+        assert _selectors(_click_action(node)) == {"data-testid": "go"}
+
+    def test_selector_name_at_the_cap_is_kept(self) -> None:
+        """A selector whose name is exactly the cap is kept."""
+        name = "data-" + "n" * (MAX_LABEL_LENGTH - len("data-"))
+        node = _element_node(200, "button", attributes={"id": "go", name: "x"})
+        assert _selectors(_click_action(node)) == {name: "x"}
+
+    def test_selector_count_is_capped(self) -> None:
+        """A node keeps its first selectors, up to the count cap."""
+        attributes = {"id": "go"} | {f"data-a{i:02d}": str(i) for i in range(30)}
+        node = _element_node(200, "button", attributes=attributes)
+        kept = [f"data-a{i:02d}" for i in range(MAX_SELECTOR_ATTRS)]
+        assert list(_selectors(_click_action(node))) == kept
+
+    def test_selector_cap_holds_across_attribute_mutations(self) -> None:
+        """A mutation adds selectors up to the cap and still updates a kept one."""
+        first = {f"data-a{i:02d}": "old" for i in range(15)}
+        node = _element_node(200, "button", attributes={"id": "go"} | first)
+        more = {f"data-b{i:02d}": "new" for i in range(10)} | {"data-a00": "changed"}
+        change = _mutation(2000, attributes=[{"id": 200, "attributes": more}])
+        selectors = _selectors(_click_action(node, change))
+        assert len(selectors) == MAX_SELECTOR_ATTRS
+        assert selectors["data-a00"] == "changed"
+        added = [name for name in selectors if name.startswith("data-b")]
+        assert added == [f"data-b{i:02d}" for i in range(MAX_SELECTOR_ATTRS - 15)]
+
+
+class TestPageUrlLimits:
+    """The page URL of a Meta event is cut at the URL cap."""
+
+    def test_long_page_url_is_cut(self) -> None:
+        """Every place that carries the page URL carries the cut URL."""
+        href = "https://example.com/" + "u" * 5_000
+        cut = href[:MAX_URL_LENGTH] + "…"
+        node = _element_node(200, "button", attributes={"aria-label": "Go"})
+        events = [
+            _meta(1000, href),
+            _full_snapshot(1500, _document_root(node)),
+            _click(2000, 200),
+            _plugin_console_error(3000, "boom"),
+        ]
+        result = RrwebAnalyzer().analyze(events)
+        navigate, click, error = result.actions
+        assert navigate.url == cut
+        assert navigate.description == f"Navigated to {cut}"
+        assert navigate.metadata == {"url": cut}
+        assert click.url == cut
+        assert error.url == cut
+        assert [page.url for page in result.pages] == [cut]
+        assert [e.url for e in result.errors] == [cut]
+
+    def test_page_url_at_the_cap_is_whole(self) -> None:
+        """A URL of exactly the cap has no ellipsis."""
+        href = "https://example.com/".ljust(MAX_URL_LENGTH, "u")
+        result = RrwebAnalyzer().analyze([_meta(1000, href)])
+        (navigate,) = result.actions
+        assert navigate.url == href
+        assert navigate.description == f"Navigated to {href}"
+
+    def test_page_url_that_is_not_a_string_becomes_cut_text(self) -> None:
+        """A page URL that is not a string is cut in its text form."""
+        href = list(range(1_000))
+        cut = str(href)[:MAX_URL_LENGTH] + "…"
+        meta = {"type": 4, "data": {"href": href}, "timestamp": 1000}
+        result = RrwebAnalyzer().analyze([meta])
+        (navigate,) = result.actions
+        assert navigate.url == cut
+        assert navigate.metadata == {"url": cut}
+        assert [page.url for page in result.pages] == [cut]
+
+
+def _text_input(node_id: int = 220) -> dict[str, Any]:
+    """Build a FullSnapshot with one text input (``input #note type=text``).
+
+    Args:
+        node_id: The id of the input element.
+
+    Returns:
+        The rrweb FullSnapshot event dict.
+    """
+    node = _element_node(node_id, "input", attributes={"type": "text", "id": "note"})
+    return _full_snapshot(1500, _document_root(node))
+
+
+class TestInputTextLimits:
+    """The typed text in an input description is cut at the label cap."""
+
+    def test_long_input_text_is_cut(self) -> None:
+        """Typed text over the cap is cut; the metadata keeps the full length."""
+        events = [_text_input(), _input(2000, 220, text="t" * 5_000)]
+        entered = _only_action(events, "input")
+        cut = "t" * MAX_LABEL_LENGTH + "…"
+        assert entered.description == f"Entered '{cut}' in input #note type=text"
+        assert entered.target_desc == "input #note type=text"
+        assert entered.metadata["text_length"] == 5_000
+
+    def test_input_text_at_the_cap_is_whole(self) -> None:
+        """Typed text of exactly the cap has no ellipsis."""
+        text = "t" * MAX_LABEL_LENGTH
+        events = [_text_input(), _input(2000, 220, text=text)]
+        entered = _only_action(events, "input")
+        assert entered.description == f"Entered '{text}' in input #note type=text"
+
+    def test_long_non_string_input_text_is_cut(self) -> None:
+        """Typed text that is not a string is cut in its text form."""
+        value = list(range(2_000))
+        typed = {
+            "type": 3,
+            "data": {"source": 5, "id": 220, "text": value},
+            "timestamp": 2000,
+        }
+        entered = _only_action([_text_input(), typed], "input")
+        cut = str(value)[:MAX_LABEL_LENGTH] + "…"
+        assert entered.description == f"Entered '{cut}' in input #note type=text"
+        assert entered.metadata["text_length"] == 0
+
+
+class TestConsoleMessageLimits:
+    """A console error message is cut at the message cap."""
+
+    def test_long_console_message_is_cut(self) -> None:
+        """Every place that carries the message carries the cut message."""
+        events = [_meta(1000, "/x"), _plugin_console_error(2000, "m" * 5_000)]
+        result = RrwebAnalyzer().analyze(events)
+        (error,) = [a for a in result.actions if a.action == "console_error"]
+        cut = "m" * MAX_MESSAGE_LENGTH + "…"
+        assert error.description == f"Console error: {cut}"
+        assert error.target_desc == cut
+        assert error.metadata == {"message": cut}
+        assert [e.message for e in result.errors] == [cut]
+
+    def test_console_message_at_the_cap_is_whole(self) -> None:
+        """A message of exactly the cap has no ellipsis."""
+        message = "m" * MAX_MESSAGE_LENGTH
+        events = [_meta(1000, "/x"), _plugin_console_error(2000, message)]
+        result = RrwebAnalyzer().analyze(events)
+        assert [e.message for e in result.errors] == [message]
+
+    def test_joined_console_message_is_cut(self) -> None:
+        """The cap applies to the joined message, not to each argument."""
+        parts = ["a" * 1_500, "b" * 1_500]
+        events = [_meta(1000, "/x"), _plugin_console_error(2000, *parts)]
+        result = RrwebAnalyzer().analyze(events)
+        joined = " ".join(parts)
+        assert [e.message for e in result.errors] == [joined[:MAX_MESSAGE_LENGTH] + "…"]

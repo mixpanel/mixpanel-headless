@@ -125,6 +125,21 @@ The `description` column on `actions_df` is the analyzer's full human-readable p
 
 `bundle.summary_markdown` concatenates the per-replay timelines with a totals header. The `mp replays analyze` CLI command renders the same output.
 
+### Limits on recorded text
+
+A recording controls the text that the analyzer repeats in `target_desc`, `description`, `url`, and `metadata`. The analyzer cuts that text at fixed lengths, so the time and the memory of an analysis stay in proportion to the size of the recording. A cut value ends with `…`.
+
+| Text | Limit |
+|------|-------|
+| One part of a DOM element label: tag name, `aria-label`, `title`, `alt`, element text, `placeholder`, `id`, input `type`, link `href` | 200 characters |
+| One `data-*` selector value in `metadata` | 200 characters. An element keeps its first 20 selectors. A selector with a name over 200 characters is left out. |
+| The page URL (`url`, `Navigated to …`) | 2,048 characters |
+| One selected text in `Selected '…'` | 200 characters. The analyzer reads the first 10 ranges of a selection, and a final `…` marks the ranges it did not read. `metadata["range_count"]` is the full count. |
+| A whole element description. An element with no label takes the description of its parent (`span in div in …`). | 1,000 characters |
+| The typed text in `Entered '…'` | 200 characters. `metadata["text_length"]` is the full length. |
+| One console error message (`Console error: …`, `metadata["message"]`, `errors`) | 2,048 characters |
+| One wireframe element label or role (screenshot recordings) | 50 characters |
+
 ## Aggregations
 
 Bundle-level aggregations return DataFrames (following the `FlowQueryResult` idiom):
