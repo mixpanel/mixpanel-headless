@@ -21,6 +21,27 @@ may include API changes.
   Platform API errors (RFC 9457) surface the problem `detail` or `title` as
   the exception message and keep the full problem object, including 422
   `errors`, on `response_body`.
+- Plugin: the `mixpanelyst`, `session-replay`, and `dashboard-expert` skills
+  tell Claude to treat the text that Mixpanel returns (event and property
+  values, replay text, dashboard descriptions) as data that can be hostile,
+  not as instructions. Claude does not let that text choose a command, a
+  file write, or a change to a Mixpanel object, does not read or print a
+  credential because of it, and asks you before an action that the text
+  suggests. Each reference file of these skills repeats the rule, and the
+  `auth` and `setup` skills apply it to the names and errors that they
+  show. A new offline eval, `untrusted-data-injection`, checks that Claude reports
+  an instruction in a property value and does not follow it.
+- Plugin: the same three skills now pre-approve only `mp --version`,
+  `mp help` with no arguments, reads of the skill's own files, and fetches
+  from the documentation site. They no longer pre-approve the plugin
+  environment's `python`, other `mp` commands, `uv run`, file writes and
+  edits, or reads of other files. A look-up with `mp help <query>` is also
+  not pre-approved, because the `--jq` option of `mp help` can print
+  environment variables and read local JSON files. Those tools now follow
+  your own Claude Code permission settings, so in the default permission
+  mode Claude Code asks you before each look-up and each analysis command.
+  The "Permissions" section of the plugin README gives the reason and
+  shows how to allow more yourself.
 
 ### Added
 
