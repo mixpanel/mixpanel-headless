@@ -1283,6 +1283,157 @@ def test_env_base_url_override_unset_leaves_capture_unmarked(
     assert capture.interactions[0].request.scheme_host == "https://mixpanel.com"
 
 
+def test_env_custom_header_marks_entry_call_capture(
+    record_session: RecordSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An entry call made under the custom header pair marks the capture.
+
+    Args:
+        record_session: The activated record session.
+        monkeypatch: pytest env patcher.
+    """
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+
+    monkeypatch.delenv("MP_CUSTOM_HEADER_NAME", raising=False)
+    monkeypatch.delenv("MP_CUSTOM_HEADER_VALUE", raising=False)
+    nodeid = "tests/unit/test_fake.py::test_custom_header"
+    record_session.begin_test(nodeid, None)
+    # Set INSIDE the test body, as the custom header tests do.
+    monkeypatch.setenv("MP_CUSTOM_HEADER_NAME", "X-Internal-Key")
+    monkeypatch.setenv("MP_CUSTOM_HEADER_VALUE", "internal-1")
+    client = MixpanelAPIClient(
+        session=_make_session(), _transport=httpx.MockTransport(_annotation_handler)
+    )
+    client.list_annotations()
+    record_session.finish_test(nodeid)
+
+    capture = record_session.captures[-1]
+    assert capture.env_custom_header is True
+    assert capture.env_base_url_override is False
+
+
+def test_env_custom_header_marks_raw_transport_capture(
+    record_session: RecordSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raw transport interaction under the custom header pair marks it too.
+
+    Args:
+        record_session: The activated record session.
+        monkeypatch: pytest env patcher.
+    """
+    nodeid = "tests/unit/test_fake.py::test_custom_header_raw"
+    record_session.begin_test(nodeid, None)
+    monkeypatch.setenv("MP_CUSTOM_HEADER_NAME", "X-Internal-Key")
+    monkeypatch.setenv("MP_CUSTOM_HEADER_VALUE", "internal-1")
+    with httpx.Client(transport=httpx.MockTransport(_annotation_handler)) as raw:
+        raw.get("https://mixpanel.com/api/app/projects/12345/annotations/")
+    record_session.finish_test(nodeid)
+
+    capture = record_session.captures[-1]
+    assert capture.env_custom_header is True
+    assert capture.entry_calls == []
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("X-Internal-Key", None), (None, "internal-1"), ("", "internal-1"), ("X", "")],
+    ids=["name-only", "value-only", "empty-name", "empty-value"],
+)
+def test_env_custom_header_incomplete_pair_leaves_capture_unmarked(
+    record_session: RecordSession,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str | None,
+    value: str | None,
+) -> None:
+    """A pair that the library ignores leaves the capture unmarked.
+
+    The library adds the header only when both variables are non-empty, so
+    the recorder applies the same rule.
+
+    Args:
+        record_session: The activated record session.
+        monkeypatch: pytest env patcher.
+        name: ``MP_CUSTOM_HEADER_NAME``, or None for unset.
+        value: ``MP_CUSTOM_HEADER_VALUE``, or None for unset.
+    """
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+
+    for env_name, env_value in (
+        ("MP_CUSTOM_HEADER_NAME", name),
+        ("MP_CUSTOM_HEADER_VALUE", value),
+    ):
+        if env_value is None:
+            monkeypatch.delenv(env_name, raising=False)
+        else:
+            monkeypatch.setenv(env_name, env_value)
+    nodeid = "tests/unit/test_fake.py::test_no_custom_header"
+    record_session.begin_test(nodeid, None)
+    client = MixpanelAPIClient(
+        session=_make_session(), _transport=httpx.MockTransport(_annotation_handler)
+    )
+    client.list_annotations()
+    record_session.finish_test(nodeid)
+
+    assert record_session.captures[-1].env_custom_header is False
+
+
+def test_client_subclass_excludes_the_entry_call(
+    record_session: RecordSession,
+) -> None:
+    """A call on a test subclass of the client is excluded; a plain client is not.
+
+    Args:
+        record_session: The activated record session.
+    """
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+
+    class _SubclassedClient(MixpanelAPIClient):
+        """Test subclass that the runner cannot rebuild."""
+
+    nodeid = "tests/unit/test_fake.py::test_subclassed_client"
+    record_session.begin_test(nodeid, None)
+    for client_class in (_SubclassedClient, MixpanelAPIClient):
+        client = client_class(
+            session=_make_session(),
+            _transport=httpx.MockTransport(_annotation_handler),
+        )
+        client.list_annotations()
+    record_session.finish_test(nodeid)
+
+    subclass_call, plain_call = record_session.captures[-1].entry_calls
+    assert subclass_call.excluded_reason == "unserializable_input"
+    assert plain_call.excluded_reason is None
+
+
+def test_spec_mock_client_is_not_a_requesting_client() -> None:
+    """A ``MagicMock(spec=MixpanelAPIClient)`` passes ``isinstance`` but is no client.
+
+    The builder tests wrap such a mock in a real ``Workspace``. It must not
+    count as a client subclass or as a client with an injected resolver.
+    """
+    from conformance.record.plugin import (
+        _client_subclassed,
+        _requesting_client,
+        _token_resolver_injected,
+    )
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+    from mixpanel_headless.workspace import Workspace
+
+    mock_client = umock.MagicMock(spec=MixpanelAPIClient)
+    workspace = object.__new__(Workspace)
+    workspace._api_client = mock_client
+
+    assert isinstance(mock_client, MixpanelAPIClient)
+    for instance, arguments in (
+        (mock_client, {}),
+        (workspace, {}),
+        (None, {"c": mock_client}),
+    ):
+        assert _requesting_client(instance, arguments) is None
+        assert _client_subclassed(instance, arguments) is False
+        assert _token_resolver_injected(instance, arguments) is False
+
+
 class _OpenModel(BaseModel):
     """A model that keeps undeclared keys, like ``SavedMetric``."""
 

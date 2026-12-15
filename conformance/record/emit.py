@@ -1142,6 +1142,7 @@ _DETAILED_EXCLUSIONS = frozenset(
         "patched_library_seam",
         "fs_dependent",
         "env_base_url_override",
+        "env_custom_header",
         "layer3_deferred",
         "raw_transport_no_entrypoint",
         "freeze_incompatible",
@@ -1211,6 +1212,12 @@ def _classify_capture(
         # the recorded URLs are host-dependent (loopback / proxy hosts)
         # and cannot replay without that environment (PR #235 tests).
         exclusions.add("env_base_url_override", nodeid)
+        return []
+    if capture.env_custom_header:
+        # Captures taken while MP_CUSTOM_HEADER_NAME / MP_CUSTOM_HEADER_VALUE
+        # was set: the library sends that header and masks its value in
+        # error text, and a vector cannot carry the environment.
+        exclusions.add("env_custom_header", nodeid)
         return []
     vectors: list[_PendingVector] = []
     for call in capture.entry_calls:
