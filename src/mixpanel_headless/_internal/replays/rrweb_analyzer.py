@@ -549,6 +549,9 @@ class DOMTracker:
     MAX_ANCESTOR_DEPTH = 3
     MAX_NODES = 50000
 
+    MAX_TEXT_CHILDREN = 100
+    """The most direct children that the text of an interactive element reads."""
+
     def __init__(self) -> None:
         """Initialize an empty node map + description cache."""
         self.nodes: dict[int, dict[str, Any]] = {}
@@ -696,12 +699,17 @@ class DOMTracker:
             self.reached_max_nodes = True
 
     def _extract_text(self, node: dict[str, Any]) -> str:
-        """Concatenate direct text-child content for an interactive element."""
+        """Concatenate direct text-child content for an interactive element.
+
+        Only the first :attr:`MAX_TEXT_CHILDREN` children are read, so a wide
+        element costs a fixed amount of work, also at the node limit. A known
+        element that a walk adds again at the limit keeps its text.
+        """
         texts: list[str] = []
         children = node.get("childNodes")
         if not isinstance(children, list):
             return ""
-        for child in children:
+        for child in islice(children, self.MAX_TEXT_CHILDREN):
             if isinstance(child, dict) and child.get("type") == NodeType.TEXT:
                 text = self._sanitize_value(child.get("textContent", ""))
                 if text:

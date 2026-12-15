@@ -951,6 +951,46 @@ class TestDOMTrackerDirect:
         tracker.add_node(_wide_div(1, [junk, _element_node(2, "span"), junk]))
         assert list(tracker.nodes) == [1, 2]
 
+    def test_interactive_text_reads_a_fixed_number_of_children(self) -> None:
+        """The text of a wide interactive element reads a fixed number of children."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 1
+        children = _CountingChildren([{"type": 3, "textContent": "x"}] * 100_000)
+        button = _element_node(1, "button")
+        button["childNodes"] = children
+        tracker.add_node(button)
+        assert children.reads == DOMTracker.MAX_TEXT_CHILDREN
+        assert tracker.nodes[1]["text"] == " ".join("x" * DOMTracker.MAX_TEXT_CHILDREN)
+
+    def test_known_button_at_the_limit_keeps_its_text(self) -> None:
+        """At the limit, a known button keeps its text and reads few children."""
+        tracker = DOMTracker()
+        tracker.MAX_NODES = 2
+        tracker.add_node(_element_node(1, "button", text="Buy"))
+        assert len(tracker.nodes) == 2
+        children = _CountingChildren(
+            [{"type": 3, "textContent": "Buy"}, *([{}] * 100_000)]
+        )
+        button = _element_node(1, "button")
+        button["childNodes"] = children
+        tracker.add_node(button)
+        assert children.reads == DOMTracker.MAX_TEXT_CHILDREN
+        assert tracker.get_node_description(1) == 'button "Buy"'
+
+    @pytest.mark.parametrize(
+        ("index", "text"),
+        [(DOMTracker.MAX_TEXT_CHILDREN - 1, "Go"), (DOMTracker.MAX_TEXT_CHILDREN, "")],
+    )
+    def test_interactive_text_stops_at_the_child_cap(
+        self, index: int, text: str
+    ) -> None:
+        """A text child at the last read position counts; one after it does not."""
+        tracker = DOMTracker()
+        button = _element_node(1, "button")
+        button["childNodes"] = [*([{}] * index), {"type": 3, "textContent": "Go"}]
+        tracker.add_node(button)
+        assert tracker.nodes[1]["text"] == text
+
     @pytest.mark.parametrize("junk", [5, "x", None, ["y"]])
     def test_interactive_text_skips_entries_that_are_not_dicts(self, junk: Any) -> None:
         """The text of an interactive element skips child entries that are not dicts."""
@@ -3634,6 +3674,8 @@ class TestDocumentedLimits:
         assert MAX_SELECTOR_ATTRS == 20
         assert MAX_SELECTION_RANGES == 10
         assert MAX_SELECTION_TEXT == 200
+        assert DOMTracker.MAX_NODES == 50_000
+        assert DOMTracker.MAX_TEXT_CHILDREN == 100
 
 
 class TestClip:

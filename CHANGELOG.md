@@ -103,9 +103,10 @@ may include API changes.
   grew with the square of the child count, so one node with 600,000 empty
   children (about 2 MB of JSON) took about 20 seconds to read. Now one walk
   reads a child list only as far as the node limit (50,000 nodes) allows,
-  and its queue removes each entry in constant time. A child entry that is
-  not a dict, and a `childNodes` value that is not a list, are skipped.
-  Before, they stopped the analysis with an exception.
+  and its queue removes each entry in constant time. The text of a button,
+  link, or other interactive element reads its first 100 direct children. A
+  child entry that is not a dict, and a `childNodes` value that is not a
+  list, are skipped. Before, they stopped the analysis with an exception.
 - The session replay analyzer bounds the text that it copies from a
   recording. Before, a crafted recording could make one analysis use memory
   far beyond the size of the recording: a Selection event kept a full copy
