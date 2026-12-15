@@ -999,24 +999,32 @@ class TestDOMTrackerDirect:
         assert tracker.nodes[500]["text"] == "Go"
         assert tracker.nodes[1]["text"] == text
 
-    @pytest.mark.parametrize(
-        ("index", "text"),
-        [(DOMTracker.MAX_TEXT_CHILDREN - 1, "New"), (DOMTracker.MAX_TEXT_CHILDREN, "")],
-    )
-    def test_text_change_names_the_element_only_inside_the_child_cap(
-        self, index: int, text: str
+    @pytest.mark.parametrize("remove_earlier_child", [False, True])
+    def test_text_change_past_the_child_cap_names_the_element(
+        self, remove_earlier_child: bool
     ) -> None:
-        """A text mutation renames the element only for a child inside the cap."""
+        """A text mutation names the element, also for a child past the cap.
+
+        The tracker keeps no child order. After the removal of an earlier
+        child, a child that the walk found past the cap can be inside it, so
+        a text mutation names the element for each child position.
+        """
         tracker = DOMTracker()
         button = _element_node(1, "button")
         button["childNodes"] = [
-            *([{}] * index),
+            *(
+                _element_node(100 + i, "span")
+                for i in range(DOMTracker.MAX_TEXT_CHILDREN)
+            ),
             {"id": 500, "type": 3, "textContent": " "},
         ]
         tracker.add_node(button)
+        assert tracker.nodes[1]["text"] == ""
+        if remove_earlier_child:
+            tracker.remove_node(100)
         tracker.update_text(500, "New")
         assert tracker.nodes[500]["text"] == "New"
-        assert tracker.nodes[1]["text"] == text
+        assert tracker.get_node_description(1) == 'button "New"'
 
     @pytest.mark.parametrize("junk", [5, "x", None, ["y"]])
     def test_interactive_text_skips_entries_that_are_not_dicts(self, junk: Any) -> None:

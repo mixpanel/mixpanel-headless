@@ -671,13 +671,13 @@ class DOMTracker:
 
             elif node_type == NodeType.TEXT:
                 text_content = self._node_text(current_node.get("textContent", ""))
-                names_parent = position < self.MAX_TEXT_CHILDREN
-                if not names_parent:
-                    self.nodes[node_id]["names_parent"] = False
                 if text_content:
                     self.nodes[node_id]["text"] = text_content
+                    # Inside one walk the position of the child is known, so
+                    # a text child past the cap does not name its parent, as
+                    # in _extract_text.
                     if (
-                        names_parent
+                        position < self.MAX_TEXT_CHILDREN
                         and current_parent_id
                         and current_parent_id in self.nodes
                         and "text" in self.nodes[current_parent_id]
@@ -712,9 +712,10 @@ class DOMTracker:
 
         Only the first :attr:`MAX_TEXT_CHILDREN` children are read, so a wide
         element costs a fixed amount of work, also at the node limit. A known
-        element that a walk adds again at the limit keeps its text. A text
-        child past the cap does not name the element later either:
-        :meth:`add_node` and :meth:`update_text` apply the same cap.
+        element that a walk adds again at the limit keeps its text. In a
+        walk, a text child past the cap does not name the element either, as
+        :meth:`add_node` applies the same cap. A later text mutation on that
+        child names the element, as :meth:`update_text` explains.
         """
         texts: list[str] = []
         children = node.get("childNodes")
@@ -735,8 +736,9 @@ class DOMTracker:
     def update_text(self, node_id: int, text: str) -> None:
         """Update the text of a node + its interactive ancestor, if any.
 
-        A text node past the first :attr:`MAX_TEXT_CHILDREN` children of its
-        parent does not change the parent's text, as in :meth:`add_node`.
+        The text change names the parent for each child position, as it did
+        before :attr:`MAX_TEXT_CHILDREN`. The tracker keeps no child order,
+        so after a mutation it cannot tell if the child is inside the cap.
         """
         sanitized_text = self._node_text(text)
         if node_id in self.nodes:
@@ -746,14 +748,8 @@ class DOMTracker:
                 self.nodes[node_id].pop("text", None)
             self._description_cache.pop(node_id, None)
 
-        node_data = self.nodes.get(node_id, {})
-        parent_id = node_data.get("parent_id")
-        if (
-            node_data.get("names_parent", True)
-            and parent_id
-            and parent_id in self.nodes
-            and "text" in self.nodes[parent_id]
-        ):
+        parent_id = self.nodes.get(node_id, {}).get("parent_id")
+        if parent_id and parent_id in self.nodes and "text" in self.nodes[parent_id]:
             if sanitized_text:
                 self.nodes[parent_id]["text"] = sanitized_text
             else:
