@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Create or reuse the plugin's own virtual environment, install
-# mixpanel_headless (0.4.0 or newer) and the analysis stack into it, then
+# mixpanel_headless (0.6.0 or newer) and the analysis stack into it, then
 # verify the imports, the built-in API reference (mp help), and credentials.
 #
 # Usage: setup.sh <venv-path>
@@ -112,10 +112,11 @@ read -r _ venv_minor <<<"$(python_version "$venv_python")"
 echo "✓ Python $("$venv_python" -c 'import platform; print(platform.python_version())')"
 
 # The floor matters: the skills look up every API name with `mp help`
-# (first shipped in 0.3.0), and they teach saved metrics, saved behaviors,
-# and metric references (first shipped in 0.4.0). A bare package name never
-# upgrades an older install.
-MIXPANEL_HEADLESS_PKG="mixpanel-headless>=0.4.0"
+# (first shipped in 0.3.0), they teach saved metrics, saved behaviors,
+# and metric references (first shipped in 0.4.0), and they read and write
+# business context through the v1 Platform API (first shipped in 0.6.0).
+# A bare package name never upgrades an older install.
+MIXPANEL_HEADLESS_PKG="mixpanel-headless>=0.6.0"
 DEPS=(pandas numpy matplotlib seaborn 'networkx>=3.0' 'anytree>=2.8.0' scipy)
 
 # pyarrow is only needed on Python 3.11+ (for pandas 3.x Arrow-backed dtypes)

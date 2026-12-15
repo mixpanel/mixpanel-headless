@@ -33,7 +33,7 @@ Before the first analysis command, run `${CLAUDE_PLUGIN_DATA}/venv/bin/mp --vers
 
 1. Ask the user to run `/mixpanel-headless:setup` before any analysis code.
 2. For look-ups until then, run the bare command `mp --version` on its own (the `mp` on `PATH`, not the plugin path).
-3. If it shows 0.4.0 or later, use the bare `mp help <query>` for look-ups only.
+3. If it shows 0.6.0 or later, use the bare `mp help <query>` for look-ups only.
 
 Do not run analysis code with a Python or `mp` found on `PATH`, because its library version is unknown. The one other route is the user's own project: if it already has `mixpanel_headless` (for example a uv project), `uv run python` works. Like all analysis code, that command is not pre-approved.
 

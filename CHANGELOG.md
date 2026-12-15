@@ -5,7 +5,26 @@ loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows semver but is currently pre-1.0, so minor versions
 may include API changes.
 
-## Unreleased
+## 0.6.0 — 2026-12-15
+
+Minor release with breaking changes to business context and to credential
+checks. Business context moves to the v1 Platform API, because Mixpanel is
+removing the legacy App API routes. `clear_business_context()` now deletes
+the context, oversize content gives HTTP 422 in place of 400, and
+`MixpanelAPIClient.get_business_context_chain()` is removed. Credentials no
+longer reach error messages or tracebacks: secrets and tokens lose
+surrounding whitespace, and a value with a control character is rejected
+with a message that omits the value. The session replay analyzer bounds the
+recording text that it copies and its walk of the DOM. The plugin moves to
+version 0.6.0. It treats the text that Mixpanel returns as untrusted data,
+pre-approves only fixed read-only commands, and needs the library 0.6.0 or
+later.
+
+### Added
+
+- `BusinessContext.updated_at`, the last-saved time (`None` when unset).
+- `MixpanelAPIClient.platform_request()` and
+  `MixpanelAPIClient.delete_business_context()`.
 
 ### Changed
 
@@ -42,17 +61,28 @@ may include API changes.
   mode Claude Code asks you before each look-up and each analysis command.
   The "Permissions" section of the plugin README gives the reason and
   shows how to allow more yourself.
-
-### Added
-
-- `BusinessContext.updated_at`, the last-saved time (`None` when unset).
-- `MixpanelAPIClient.platform_request()` and
-  `MixpanelAPIClient.delete_business_context()`.
+- Plugin: the skills need `mixpanel_headless` 0.6.0 or later. Setup pins
+  `mixpanel-headless>=0.6.0`, so a 0.4.x or 0.5.x environment upgrades. The
+  business context guidance describes the 0.6.0 behavior (`updated_at`, a
+  clear that deletes), and Mixpanel is removing the routes that older
+  releases call.
 
 ### Removed
 
 - `MixpanelAPIClient.get_business_context_chain()`; the project read carries
   the organization context.
+
+### Fixed
+
+- `MixpanelAPIClient.register_lookup_table()` and `download_lookup_table()`
+  raise `MixpanelHeadlessError` (`HTTP_ERROR`) on a transport failure, as
+  every other call does, instead of the raw `httpx` exception. `mp
+  lookup-tables upload` and `mp lookup-tables download` print the one-line
+  error for such a failure, not a traceback.
+- In a session replay analysis, a click on an element before the recording
+  adds that element no longer hides the element's label in later actions.
+  Before, the first lookup cached `element` as the description, and later
+  clicks kept it.
 
 ### Security
 
@@ -135,18 +165,6 @@ may include API changes.
     2,048 characters.
   - A wireframe element role is cut at 50 characters, as a label already
     was.
-
-### Fixed
-
-- `MixpanelAPIClient.register_lookup_table()` and `download_lookup_table()`
-  raise `MixpanelHeadlessError` (`HTTP_ERROR`) on a transport failure, as
-  every other call does, instead of the raw `httpx` exception. `mp
-  lookup-tables upload` and `mp lookup-tables download` print the one-line
-  error for such a failure, not a traceback.
-- In a session replay analysis, a click on an element before the recording
-  adds that element no longer hides the element's label in later actions.
-  Before, the first lookup cached `element` as the description, and later
-  clicks kept it.
 
 ## 0.5.0 — 2026-11-18
 
