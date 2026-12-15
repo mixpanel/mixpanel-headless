@@ -188,6 +188,25 @@ the `time.monotonic` the freeze installed. Such a test usually moves its
 clock from inside its own transport handler, which never runs at replay,
 so the library sends a different number of requests.
 
+`unserializable_input` also covers a capture whose client has a
+test-supplied token resolver, when that resolver returns a bearer that
+the bound session does not hold. The session-relative authorization check
+used to stop the whole run on such a capture, because it took the header
+for a leaked credential. The runner always replays with the default
+resolver, so the vector cannot replay. The plugin notes at each
+entry-call open whether the client's `_token_resolver` is the library's
+`OnDiskTokenResolver`. A mismatch on a client without a test-supplied
+resolver still stops the run. Added for the 0.6.0 re-pin, after a
+credential-redaction test gave an `oauth_token` account an inline token
+and a resolver that returns a different one.
+
+The plugin reads the `MixpanelAPIClient` and `Workspace` classes once,
+when the session activates, and every client check compares against
+those classes. A test may replace `api_client.MixpanelAPIClient` with a
+factory function. A fresh import at each call then returned the factory,
+and `isinstance` raised `TypeError` inside the wrapped call, so the test
+failed under record mode only.
+
 ## Drift check
 
 The Conformance workflow re-extracts to `/tmp/re-extract` with the committed

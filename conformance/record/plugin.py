@@ -562,6 +562,78 @@ def _me_service_stubbed(instance: Any) -> bool:
     return not isinstance(me_service, MeService)
 
 
+_CLIENT_TYPES: list[tuple[type[Any], type[Any]]] = []
+"""Cache for :func:`_library_client_types` (empty until the first lookup)."""
+
+
+def _library_client_types() -> tuple[type[Any], type[Any]]:
+    """Return the real ``MixpanelAPIClient`` and ``Workspace`` classes.
+
+    The classes are read once and cached. :meth:`RecordSession.activate`
+    reads them before any test runs, so a test that replaces a module
+    attribute with a factory (``monkeypatch.setattr(api_client_mod,
+    "MixpanelAPIClient", factory)``) cannot change what the client checks
+    compare against. A fresh import at each call would return the factory,
+    and ``isinstance`` would raise ``TypeError`` inside the wrapped call.
+
+    Returns:
+        ``(MixpanelAPIClient, Workspace)``.
+    """
+    if not _CLIENT_TYPES:
+        from mixpanel_headless._internal.api_client import MixpanelAPIClient
+        from mixpanel_headless.workspace import Workspace
+
+        _CLIENT_TYPES.append((MixpanelAPIClient, Workspace))
+    return _CLIENT_TYPES[0]
+
+
+def _requesting_client(instance: Any, arguments: dict[str, Any]) -> Any:
+    """Find the real ``MixpanelAPIClient`` that a wrapped call uses.
+
+    Looks at the receiver itself, then a ``Workspace`` receiver's
+    ``_api_client``, then (for a receiver that is neither) the first client
+    passed as an argument (the ``paginate_all(client, ...)`` pattern).
+
+    Args:
+        instance: The receiver of the wrapped call (any type).
+        arguments: Bound non-self arguments of the call.
+
+    Returns:
+        The client, or None when no real client is found (mocks and other
+        stand-ins do not count).
+    """
+    client_type, workspace_type = _library_client_types()
+    if isinstance(instance, client_type):
+        return instance
+    if isinstance(instance, workspace_type):
+        candidate = getattr(instance, "_api_client", None)
+        return candidate if isinstance(candidate, client_type) else None
+    return next(
+        (value for value in arguments.values() if isinstance(value, client_type)),
+        None,
+    )
+
+
+def _token_resolver_injected(instance: Any, arguments: dict[str, Any]) -> bool:
+    """Detect a test-supplied token resolver on the requesting client.
+
+    Args:
+        instance: The receiver of the wrapped call (any type).
+        arguments: Bound non-self arguments of the call.
+
+    Returns:
+        True when the client's ``_token_resolver`` is not the library's
+        ``OnDiskTokenResolver``. False when there is no real client.
+    """
+    from mixpanel_headless._internal.auth.token_resolver import OnDiskTokenResolver
+
+    client = _requesting_client(instance, arguments)
+    if client is None:
+        return False
+    resolver = getattr(client, "_token_resolver", None)
+    return not isinstance(resolver, OnDiskTokenResolver)
+
+
 def _expected_authorization(session: Session) -> str | None:
     """Derive the expected ``authorization`` value from a bound session.
 
@@ -719,6 +791,8 @@ class RecordSession:
             raise RuntimeError("RecordSession is already active")
         self.clock.start()
         try:
+            # Read the client classes before any test can patch them.
+            _library_client_types()
             self._wrap_registry()
             self._patch_transport()
             self._patch_cli_runner()
@@ -1129,6 +1203,7 @@ class RecordSession:
             workspace_session=workspace_session,
             excluded_reason=excluded,
             client_options=self._client_options_for(instance, arguments),
+            token_resolver_injected=_token_resolver_injected(instance, arguments),
         )
         if (
             instance is not None
@@ -1233,21 +1308,7 @@ class RecordSession:
         Returns:
             ``{"max_retries": N}`` when non-default, else None.
         """
-        from mixpanel_headless._internal.api_client import MixpanelAPIClient
-        from mixpanel_headless.workspace import Workspace
-
-        client: Any = None
-        if isinstance(instance, MixpanelAPIClient):
-            client = instance
-        elif isinstance(instance, Workspace):
-            candidate = getattr(instance, "_api_client", None)
-            if isinstance(candidate, MixpanelAPIClient):
-                client = candidate
-        else:
-            for value in arguments.values():
-                if isinstance(value, MixpanelAPIClient):
-                    client = value
-                    break
+        client = _requesting_client(instance, arguments)
         if client is None:
             return None
         max_retries = getattr(client, "_max_retries", None)
@@ -1269,10 +1330,7 @@ class RecordSession:
         Returns:
             True for ``MixpanelAPIClient`` / ``Workspace`` instances.
         """
-        from mixpanel_headless._internal.api_client import MixpanelAPIClient
-        from mixpanel_headless.workspace import Workspace
-
-        return isinstance(value, MixpanelAPIClient | Workspace)
+        return isinstance(value, _library_client_types())
 
     @staticmethod
     def _sessions_for(
@@ -1299,11 +1357,11 @@ class RecordSession:
             ``(client_session, workspace_session_or_None)`` — either side
             is None when no REAL ``Session`` object is derivable.
         """
-        from mixpanel_headless._internal.api_client import MixpanelAPIClient
         from mixpanel_headless._internal.auth.session import (
             Session as _RealSession,
         )
-        from mixpanel_headless.workspace import Workspace
+
+        client_type, workspace_type = _library_client_types()
 
         def _real(candidate: Any) -> Session | None:
             """Return ``candidate`` only when it is a real ``Session``.
@@ -1316,13 +1374,13 @@ class RecordSession:
             """
             return candidate if isinstance(candidate, _RealSession) else None
 
-        if isinstance(instance, MixpanelAPIClient):
+        if isinstance(instance, client_type):
             return _real(getattr(instance, "_session", None)), None
-        if isinstance(instance, Workspace):
+        if isinstance(instance, workspace_type):
             client = getattr(instance, "_api_client", None)
             client_session = (
                 _real(getattr(client, "_session", None))
-                if isinstance(client, MixpanelAPIClient)
+                if isinstance(client, client_type)
                 else None
             )
             facade_session = _real(getattr(instance, "_session", None))
@@ -1330,7 +1388,7 @@ class RecordSession:
                 return client_session, None
             return client_session, facade_session
         for value in arguments.values():
-            if isinstance(value, MixpanelAPIClient):
+            if isinstance(value, client_type):
                 return _real(getattr(value, "_session", None)), None
         return None, None
 
@@ -1504,6 +1562,12 @@ class RecordSession:
            observed value must appear verbatim inside ``call.input`` —
            the credential replays from the vector itself.
 
+        Path 1 has one exception. When the requesting client has a
+        test-supplied token resolver, that resolver, not the session,
+        decides the bearer. A mismatch then excludes the capture as
+        ``unserializable_input``, because the runner replays with the
+        default resolver and cannot rebuild the stand-in.
+
         Args:
             nodeid: The current test's nodeid (for the error message).
             span: The attributed entry call carrying the bound session.
@@ -1521,6 +1585,10 @@ class RecordSession:
         if session is not None:
             expected = _expected_authorization(session)
             if expected is None or observed == expected:
+                return
+            if span.token_resolver_injected:
+                if span.excluded_reason is None:
+                    span.excluded_reason = "unserializable_input"
                 return
         elif _input_contains_string(span.input_encoded, observed):
             return

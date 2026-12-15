@@ -143,6 +143,11 @@ class EntryCallCapture:
             cannot encode it (PR-6 replay finding).
         mock_collaborator_calls_before: ``len(mock_calls)`` snapshot taken
             at call open, so only calls made DURING the span count.
+        token_resolver_injected: True when the requesting client was built
+            with a test-supplied token resolver, not the library's
+            ``OnDiskTokenResolver``. Such a resolver can return a bearer
+            that the bound session does not hold, and the runner always
+            replays with the default resolver.
     """
 
     index: int
@@ -160,6 +165,7 @@ class EntryCallCapture:
     callback_calls: dict[str, list[list[Any]]] = field(default_factory=dict)
     mock_collaborator: Any = None
     mock_collaborator_calls_before: int = 0
+    token_resolver_injected: bool = False
 
 
 @dataclass
