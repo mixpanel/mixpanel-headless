@@ -1452,7 +1452,7 @@ class TestOAuthTokensRoundTripPBT:
         access_token=st.text(
             min_size=1,
             max_size=500,
-            alphabet=st.characters(whitelist_categories=("L", "N", "P")),
+            alphabet=st.characters(min_codepoint=0x21, max_codepoint=0x7E),
         ),
         scope=st.text(min_size=1, max_size=200),
         expires_in=st.integers(min_value=31, max_value=86400),

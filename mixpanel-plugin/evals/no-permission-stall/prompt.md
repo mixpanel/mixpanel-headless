@@ -1,5 +1,5 @@
 ---
-description: A one-line data question run with only the tool grants the analysis skills declare. No command the plugin leads to should be denied. No credentials exist in the run, so a clear "please authenticate" answer is a pass.
+description: A one-line data question run with the tool grants of a user who allowed the plugin environment (the `plugin-eval` recipe sets them). No command the plugin leads to should be denied. No credentials exist in the run, so a clear "please authenticate" answer is a pass.
 tags: [offline]
 max_turns: 20
 timeout_seconds: 360

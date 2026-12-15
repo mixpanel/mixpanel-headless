@@ -17,11 +17,74 @@ import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import httpx
+import pytest
 import typer.testing
 
+from mixpanel_headless import Workspace
+from mixpanel_headless._internal.api_client import MixpanelAPIClient
 from mixpanel_headless.cli.main import app
+from tests.conftest import make_session
 
 runner = typer.testing.CliRunner()
+
+BEARER = "s3cr3t-token-value"
+
+
+def _workspace_failing_at(step: str, error: Exception) -> Workspace:
+    """Build a real Workspace whose transport fails at one step.
+
+    Args:
+        step: ``"every-request"`` to fail all requests, ``"signed-put"`` to fail
+            the upload to the signed URL, or ``"register"`` to fail the call
+            that registers the uploaded table.
+        error: The transport error to raise.
+
+    Returns:
+        A Workspace over a mock transport, with retries disabled.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Answer the steps before ``step`` and fail at it.
+
+        Args:
+            request: The outgoing request.
+
+        Returns:
+            A canned response for a step that comes before the failure.
+
+        Raises:
+            Exception: ``error``, at the step that fails.
+        """
+        is_upload_url = request.url.path.endswith("/upload-url/")
+        if step != "every-request" and is_upload_url:
+            results = {
+                "url": "https://storage.test.invalid/signed",
+                "path": "gs://bucket/path",
+                "key": "id",
+            }
+            return httpx.Response(200, json={"status": "ok", "results": results})
+        if step == "register" and request.method == "PUT":
+            return httpx.Response(200)
+        raise error
+
+    session = make_session(oauth_token=BEARER)
+    client = MixpanelAPIClient(
+        session=session, max_retries=0, _transport=httpx.MockTransport(handler)
+    )
+    return Workspace(session=session, _api_client=client)
+
+
+def _printed(text: str) -> str:
+    """Remove all whitespace, so that a line wrap cannot hide a value.
+
+    Args:
+        text: Captured console output.
+
+    Returns:
+        ``text`` without whitespace.
+    """
+    return "".join(text.split())
 
 
 class TestLookupTablesList:
@@ -362,3 +425,77 @@ class TestLookupTablesDownloadUrl:
 
         runner.invoke(app, ["lookup-tables", "download-url", "--data-group-id", "99"])
         mock_ws.get_lookup_download_url.assert_called_once_with(99)
+
+
+class TestLookupTablesTransportFailure:
+    """A transport failure gives the one-line CLI error, not a traceback."""
+
+    @patch("mixpanel_headless.cli.commands.lookup_tables.get_workspace")
+    def test_download_prints_one_error_line(self, mock_get_ws: MagicMock) -> None:
+        """``download`` exits 1 with ``Error:`` when the connection fails."""
+        mock_get_ws.return_value = _workspace_failing_at(
+            "every-request", httpx.ConnectError("connection refused")
+        )
+
+        result = runner.invoke(
+            app, ["lookup-tables", "download", "--data-group-id", "42"]
+        )
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, SystemExit)
+        assert "Error:" in result.output
+        assert "connection refused" in result.output
+        assert "Traceback" not in result.output
+
+    @pytest.mark.parametrize("step", ["every-request", "signed-put", "register"])
+    @patch("mixpanel_headless.cli.commands.lookup_tables.get_workspace")
+    def test_upload_prints_one_error_line(
+        self, mock_get_ws: MagicMock, step: str, tmp_path: Path
+    ) -> None:
+        """``upload`` exits 1 with ``Error:`` when any of its three calls fails."""
+        csv_file = tmp_path / "data.csv"
+        csv_file.write_text("id,name\n1,foo\n")
+        mock_get_ws.return_value = _workspace_failing_at(
+            step, httpx.ConnectError("connection refused")
+        )
+
+        result = runner.invoke(
+            app,
+            ["lookup-tables", "upload", "--name", "plans", "--file", str(csv_file)],
+        )
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, SystemExit)
+        assert "Error:" in result.output
+        assert "connection refused" in result.output
+        assert "Traceback" not in result.output
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ["lookup-tables", "download", "--data-group-id", "42"],
+            ["lookup-tables", "upload", "--name", "plans", "--file", "{csv}"],
+        ],
+        ids=["download", "upload"],
+    )
+    @patch("mixpanel_headless.cli.commands.lookup_tables.get_workspace")
+    def test_header_error_output_has_no_bearer(
+        self, mock_get_ws: MagicMock, args: list[str], tmp_path: Path
+    ) -> None:
+        """An error that quotes the Authorization header is printed without it."""
+        csv_file = tmp_path / "data.csv"
+        csv_file.write_text("id,name\n1,foo\n")
+        step = "register" if "upload" in args else "every-request"
+        mock_get_ws.return_value = _workspace_failing_at(
+            step,
+            httpx.LocalProtocolError(f"Illegal header value b'Bearer {BEARER}\\n'"),
+        )
+
+        result = runner.invoke(
+            app, [arg.replace("{csv}", str(csv_file)) for arg in args]
+        )
+
+        assert result.exit_code == 1
+        assert isinstance(result.exception, SystemExit)
+        assert "Error:" in result.output
+        assert BEARER not in _printed(result.output)
