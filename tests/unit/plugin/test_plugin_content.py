@@ -63,11 +63,13 @@ from tests.unit.plugin._content import (
     workspace_call_violations,
 )
 
-LIBRARY_FLOOR = (0, 4, 0)
+LIBRARY_FLOOR = (0, 6, 0)
 """The ``mixpanel_headless`` version that the skills need.
 
 ``mp help`` shipped in 0.3.0. Saved metrics, saved behaviors, and metric
 references, which the ``mixpanelyst`` skill teaches, shipped in 0.4.0.
+Business context on the v1 Platform API, which the ``mixpanelyst`` skill
+also teaches, shipped in 0.6.0.
 """
 
 ANY_SKILL_MAX_LINES = 500
@@ -363,7 +365,7 @@ class TestVersionFloor:
     """``setup.sh`` installs the library version that the skills need."""
 
     def test_setup_floor(self) -> None:
-        """The ``mixpanel-headless>=`` floor in ``setup.sh`` is at least 0.4.0."""
+        """The ``mixpanel-headless>=`` floor in ``setup.sh`` is at least 0.6.0."""
         script = SKILLS_ROOT / "setup" / "scripts" / "setup.sh"
         floor = parse_version_floor(read(script))
         expected = ".".join(map(str, LIBRARY_FLOOR))

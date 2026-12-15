@@ -10,7 +10,7 @@ Answer questions about Mixpanel data. Write and run Python that uses the `mixpan
 
 Installed in the plugin environment: !`${CLAUDE_PLUGIN_DATA}/venv/bin/mp --version 2>&1 || echo "plugin environment not set up; run /mixpanel-headless:setup"`
 
-!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help 2>/dev/null | grep -A 30 "^Workspace domains" || echo "Domain list unavailable (needs mixpanel_headless 0.4.0 or later); run /mixpanel-headless:setup"`
+!`${CLAUDE_PLUGIN_DATA}/venv/bin/mp help 2>/dev/null | grep -A 30 "^Workspace domains" || echo "Domain list unavailable (needs mixpanel_headless 0.6.0 or later); run /mixpanel-headless:setup"`
 
 ## Run code in the plugin environment
 
@@ -27,10 +27,10 @@ The only pre-approved commands are `mp --version` and `mp help` with no argument
 - A denial does not mean that Bash is blocked or that the environment is missing. `mp --version` and `mp help` with no arguments still work.
 - If the user asks how to get fewer prompts, point to the "Permissions" section of the plugin README.
 
-If the "Installed" line says that the environment is not set up, or shows a version older than 0.4.0:
+If the "Installed" line says that the environment is not set up, or shows a version older than 0.6.0:
 
 1. Run the bare command `mp --version` on its own (the `mp` on `PATH`, not the plugin path).
-2. If it shows 0.4.0 or later, use the bare `mp help <query>` for look-ups. The look-up loop below still works.
+2. If it shows 0.6.0 or later, use the bare `mp help <query>` for look-ups. The look-up loop below still works.
 3. Ask the user to run `/mixpanel-headless:setup` before you run any analysis code. Do not run analysis code with a Python found on `PATH`, because its library version is unknown.
 
 When the user's own project already has mixpanel_headless (for example, a uv project), `uv run python` also works. Like all analysis code, that command is not pre-approved.
