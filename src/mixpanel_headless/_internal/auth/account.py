@@ -17,8 +17,20 @@ from __future__ import annotations
 import base64
 from typing import Annotated, Literal, NewType, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import Self
+
+from mixpanel_headless._internal.auth.credential_text import (
+    bearer_header_value,
+    normalize_credential,
+)
 
 Region = Literal["us", "eu", "in"]
 """Supported Mixpanel data residency regions."""
@@ -96,9 +108,11 @@ class _AccountBase(BaseModel):
 
     - frozen instances (no in-place mutation)
     - ``extra='forbid'`` (unknown fields are rejected)
+    - validation errors omit the offending input, so a malformed secret
+      passed as a plain string is never echoed by ``str(ValidationError)``
     """
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
 
     name: Annotated[
         AccountName,
@@ -145,6 +159,29 @@ class ServiceAccount(_AccountBase):
 
     secret: SecretStr
     """Service account secret. Redacted in repr/str via Pydantic."""
+
+    @field_validator("secret")
+    @classmethod
+    def _normalize_secret(cls, value: SecretStr) -> SecretStr:
+        """Strip surrounding whitespace and reject control characters.
+
+        Args:
+            value: The candidate secret.
+
+        Returns:
+            The secret without leading or trailing whitespace.
+
+        Raises:
+            ValueError: The secret holds a control or non-printable
+                character; the message never contains the value.
+        """
+        return SecretStr(
+            normalize_credential(
+                value.get_secret_value(),
+                label="Service account secret",
+                header_safe=False,
+            )
+        )
 
     def auth_header(
         self,
@@ -200,9 +237,14 @@ class OAuthBrowserAccount(_AccountBase):
 
         Returns:
             The ``Bearer <token>`` header value.
+
+        Raises:
+            OAuthError: The resolver has no token, or the token is blank or
+                holds a character that is not legal in the header
+                (``OAUTH_TOKEN_ERROR``). The message never contains the token.
         """
         token = token_resolver.get_browser_token(self.name, self.region)
-        return f"Bearer {token}"
+        return bearer_header_value(token, account_name=self.name)
 
     def is_long_lived(self) -> bool:
         """Return whether this account survives across restarts without refresh.
@@ -236,6 +278,32 @@ class OAuthTokenAccount(_AccountBase):
     token_env: str | None = None
     """Env-var name to read the bearer from at resolution time."""
 
+    @field_validator("token")
+    @classmethod
+    def _normalize_token(cls, value: SecretStr | None) -> SecretStr | None:
+        """Strip surrounding whitespace and reject unusable characters.
+
+        Args:
+            value: The candidate inline token, or ``None`` when ``token_env``
+                is used.
+
+        Returns:
+            The token without leading or trailing whitespace, or ``None``.
+
+        Raises:
+            ValueError: The token holds whitespace, a control character, or a
+                non-ASCII character; the message never contains the value.
+        """
+        if value is None:
+            return None
+        return SecretStr(
+            normalize_credential(
+                value.get_secret_value(),
+                label="OAuth token",
+                header_safe=True,
+            )
+        )
+
     @model_validator(mode="after")
     def _validate_exactly_one_token_source(self) -> Self:
         """Enforce that exactly one of ``token`` / ``token_env`` is set.
@@ -263,9 +331,14 @@ class OAuthTokenAccount(_AccountBase):
 
         Returns:
             The ``Bearer <token>`` header value.
+
+        Raises:
+            OAuthError: The resolver has no token, or the token is blank or
+                holds a character that is not legal in the header
+                (``OAUTH_TOKEN_ERROR``). The message never contains the token.
         """
         token = token_resolver.get_static_token(self)
-        return f"Bearer {token}"
+        return bearer_header_value(token, account_name=self.name)
 
     def is_long_lived(self) -> bool:
         """Return whether this account survives across restarts without refresh.
@@ -282,9 +355,17 @@ Account = Annotated[
 ]
 """Discriminated union over the three account variants.
 
-Use ``pydantic.TypeAdapter(Account)`` to construct an account from a raw
-dict; Pydantic dispatches by the ``type`` field. The runtime types remain
-the concrete variant classes (``ServiceAccount`` etc.).
+Construct an account from a raw dict with a ``TypeAdapter`` that hides the
+input in its errors; Pydantic dispatches by the ``type`` field:
+
+    ```python
+    adapter = TypeAdapter(Account, config=ConfigDict(hide_input_in_errors=True))
+    account = adapter.validate_python(raw)
+    ```
+
+A plain ``TypeAdapter(Account)`` shows the input value in a validation
+error, and that value can be a secret. The runtime types remain the concrete
+variant classes (``ServiceAccount`` etc.).
 """
 
 

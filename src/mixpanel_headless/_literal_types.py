@@ -850,7 +850,9 @@ ALIAS_DOCS: dict[str, str] = {
     # Union / Annotated aliases and constants exported from other modules
     "Account": (
         "Discriminated union over the three account variants, dispatched on "
-        "the type field; build one from a dict with pydantic.TypeAdapter(Account)."
+        "the type field; build one from a dict with "
+        "pydantic.TypeAdapter(Account, config=ConfigDict(hide_input_in_errors=True)), "
+        "so that a validation error does not show a secret."
     ),
     "FormulaOperand": (
         "One operand of a Formula that holds its own operands (Formula.metrics): "

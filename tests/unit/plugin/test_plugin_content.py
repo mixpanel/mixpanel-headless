@@ -33,18 +33,22 @@ from tests.unit.plugin._content import (
     PLUGIN_ROOT,
     PYTHON_LANGS,
     SKILLS_ROOT,
+    UNTRUSTED_OUTPUT_NOTE,
     allowed_tools_violations,
     check_help_query,
     extract_help_queries,
     forbidden_text_violations,
     has_contents_list,
     import_violations,
+    injection_grant_violations,
     injection_violations,
+    is_analysis_skill,
     is_external,
     iter_links,
     markdown_blocks,
     parse_frontmatter,
     parse_version_floor,
+    permission_note_violations,
     plugin_markdown_files,
     read,
     reference_files,
@@ -53,6 +57,8 @@ from tests.unit.plugin._content import (
     shipped_text_files,
     skill_dirs,
     system_python_violations,
+    untrusted_data_violations,
+    untrusted_reminder_violations,
     version_floor_violations,
     workspace_call_violations,
 )
@@ -404,11 +410,13 @@ class TestPluginPythonEnvironment:
     runs outside the environment that setup built.
     """
 
-    def test_allowed_tools_do_not_grant_system_python(self) -> None:
-        """No ``allowed-tools`` grants the system Python or a bare ``mp``.
+    def test_allowed_tools_grant_only_look_ups_and_own_scripts(self) -> None:
+        """Each ``allowed-tools`` entry is a read-only look-up or the skill's own script.
 
-        ``Bash(mp --version)``, ``Bash(mp help)``, and ``Bash(mp help *)`` are
-        the only bare-``mp`` grants allowed. They cover the read-only look-up fallback before setup.
+        No skill pre-approves an interpreter, a general ``mp`` command, ``uv``,
+        a file write, or a read of any file. Mixpanel data can hold an
+        instruction, so the user approves each command that runs code,
+        changes a Mixpanel object, or writes a file.
         """
         violations: list[str] = []
         for skill in skill_dirs():
@@ -418,7 +426,7 @@ class TestPluginPythonEnvironment:
                 violations.extend(
                     allowed_tools_violations(entry, meta["allowed-tools"])
                 )
-        assert not violations, report("System Python grants", violations)
+        assert not violations, report("Pre-approved tools", violations)
 
     def test_skill_text_does_not_run_system_python(self) -> None:
         """No skill markdown runs ``python3 -c``, ``python3 -m mixpanel_headless``, or ``python3 <file>.py``.
@@ -437,3 +445,91 @@ class TestPluginPythonEnvironment:
         for path in _skill_markdown():
             violations.extend(injection_violations(path, read(path)))
         assert not violations, report("Shell injection lines", violations)
+
+    def test_injection_lines_run_only_pre_approved_look_ups(self) -> None:
+        """Each ``!`command``` line runs only look-ups that the skills pre-approve.
+
+        Claude Code checks a ``!`` line against the grants of the skill, and a
+        denied line aborts the whole skill.
+        """
+        violations: list[str] = []
+        for path in _skill_markdown():
+            violations.extend(injection_grant_violations(path, read(path)))
+        assert not violations, report("Shell injection grants", violations)
+
+
+def _analysis_skills() -> list[Path]:
+    """List the analysis skills.
+
+    Returns:
+        The directories of the skills that look up the API with the plugin
+        environment's ``mp help``. These skills read Mixpanel data and write
+        analysis code for it.
+    """
+    found: list[Path] = []
+    for skill in skill_dirs():
+        entry = skill / "SKILL.md"
+        meta = parse_frontmatter(read(entry)) if entry.is_file() else None
+        if meta and is_analysis_skill(meta.get("allowed-tools", "")):
+            found.append(skill)
+    return found
+
+
+class TestUntrustedDataGuidance:
+    """Each place that shows Mixpanel text says that the text is data.
+
+    Mixpanel returns text that other people write: event and property
+    values, replay page text, dashboard cards. A skill that reads it tells
+    the model not to follow it.
+    """
+
+    def test_scan_finds_the_analysis_skills(self) -> None:
+        """The scan finds the three analysis skills."""
+        names = {skill.name for skill in _analysis_skills()}
+        assert {"mixpanelyst", "session-replay", "dashboard-expert"} <= names
+
+    def test_analysis_skills_carry_the_section(self) -> None:
+        """Each analysis skill has the untrusted-data section with every shared rule."""
+        violations: list[str] = []
+        for skill in _analysis_skills():
+            entry = skill / "SKILL.md"
+            violations.extend(untrusted_data_violations(entry, read(entry)))
+        assert not violations, report("Untrusted-data section", violations)
+
+    def test_their_references_carry_the_reminder(self) -> None:
+        """Each reference file of an analysis skill points back at the section."""
+        violations: list[str] = []
+        for skill in _analysis_skills():
+            for ref in reference_files(skill):
+                violations.extend(untrusted_reminder_violations(ref, read(ref)))
+        assert not violations, report("Untrusted-data reminder", violations)
+
+    def test_other_skills_mark_the_text_they_show_as_data(self) -> None:
+        """A skill that is not an analysis skill still says not to follow shown text."""
+        analysis = set(_analysis_skills())
+        violations: list[str] = []
+        for skill in skill_dirs():
+            entry = skill / "SKILL.md"
+            if skill in analysis or not entry.is_file():
+                continue
+            if UNTRUSTED_OUTPUT_NOTE not in read(entry):
+                violations.append(
+                    f"{rel(entry)}:1: no sentence that starts {UNTRUSTED_OUTPUT_NOTE!r}"
+                )
+        assert not violations, report("Untrusted output note", violations)
+
+
+class TestPermissionNote:
+    """Each analysis skill tells the model which commands the user approves.
+
+    The skills pre-approve only look-ups. The model must know that analysis
+    code can prompt, and that it must not try another way after a denial.
+    """
+
+    def test_analysis_skills_say_which_commands_need_approval(self) -> None:
+        """Each analysis skill says what is pre-approved and what a denial means."""
+        violations: list[str] = []
+        for skill in _analysis_skills():
+            entry = skill / "SKILL.md"
+            violations.extend(permission_note_violations(entry, read(entry)))
+        assert not violations, report("Permission note", violations)

@@ -23,6 +23,8 @@ from datetime import datetime, timedelta, timezone
 
 from pydantic import BaseModel, ConfigDict, SecretStr, field_validator
 
+from mixpanel_headless._internal.auth.credential_text import normalize_credential
+
 
 class OAuthTokens(BaseModel):
     """Immutable OAuth 2.0 token set with expiry tracking.
@@ -39,7 +41,7 @@ class OAuthTokens(BaseModel):
         token_type: Token type, typically ``"Bearer"``.
     """
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
 
     access_token: SecretStr
     """The OAuth access token (redacted in output)."""
@@ -60,6 +62,54 @@ class OAuthTokens(BaseModel):
 
     token_type: str
     """Token type, typically ``'Bearer'``."""
+
+    @field_validator("access_token")
+    @classmethod
+    def _normalize_access_token(cls, value: SecretStr) -> SecretStr:
+        """Strip surrounding whitespace and reject unusable characters.
+
+        Args:
+            value: The candidate access token.
+
+        Returns:
+            The token without leading or trailing whitespace.
+
+        Raises:
+            ValueError: The token holds whitespace, a control character, or a
+                non-ASCII character; the message never contains the value.
+        """
+        return SecretStr(
+            normalize_credential(
+                value.get_secret_value(),
+                label="OAuth access token",
+                header_safe=True,
+            )
+        )
+
+    @field_validator("refresh_token")
+    @classmethod
+    def _normalize_refresh_token(cls, value: SecretStr | None) -> SecretStr | None:
+        """Strip surrounding whitespace and reject control characters.
+
+        Args:
+            value: The candidate refresh token, or ``None``.
+
+        Returns:
+            The token without leading or trailing whitespace, or ``None``.
+
+        Raises:
+            ValueError: The token holds a control or non-printable character;
+                the message never contains the value.
+        """
+        if value is None:
+            return None
+        return SecretStr(
+            normalize_credential(
+                value.get_secret_value(),
+                label="OAuth refresh token",
+                header_safe=False,
+            )
+        )
 
     @field_validator("expires_at")
     @classmethod
