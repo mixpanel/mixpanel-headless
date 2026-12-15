@@ -29,6 +29,9 @@ from mixpanel_headless._internal.auth.account import (
     ServiceAccount,
     TokenResolver,
 )
+from mixpanel_headless._internal.auth.credential_text import (
+    normalize_credential_or_config_error,
+)
 from mixpanel_headless._internal.auth.storage import (
     account_dir,
     accounts_root,
@@ -1454,6 +1457,9 @@ def _login_unified_relogin(
                 "MP_SECRET is not set (or stdin is empty). Pipe the secret "
                 "via --secret-stdin or set MP_SECRET in the environment."
             )
+        secret_raw = normalize_credential_or_config_error(
+            secret_raw, label="Service account secret", header_safe=False
+        )
         cm.update_account(name, username=username, secret=SecretStr(secret_raw))
     elif requested_type == "oauth_token":
         # When the caller did not pass --token-env, prefer the
@@ -1478,6 +1484,9 @@ def _login_unified_relogin(
                 f"Env var {env_name!r} is unset. Pass --token-env NAME with "
                 f"the bearer in NAME, or set {env_name} in the environment."
             )
+        bearer = normalize_credential_or_config_error(
+            bearer, label=f"Env var {env_name!r}", header_safe=True
+        )
         if token_env is not None:
             # Caller explicitly named the env var → persist the pointer.
             cm.update_account(name, token_env=token_env)
@@ -1738,6 +1747,9 @@ def _login_unified_new_credential(
                 "MP_SECRET is not set (or stdin is empty). Pipe the secret "
                 "via --secret-stdin or set MP_SECRET in the environment."
             )
+        secret_raw = normalize_credential_or_config_error(
+            secret_raw, label="Service account secret", header_safe=False
+        )
         secret = SecretStr(secret_raw)
     elif detected_type == "oauth_token":
         env_name = token_env or "MP_OAUTH_TOKEN"
@@ -1747,6 +1759,9 @@ def _login_unified_new_credential(
                 f"Env var {env_name!r} is unset. Pass --token-env NAME with the "
                 f"bearer in NAME, or set {env_name} in the environment."
             )
+        bearer = normalize_credential_or_config_error(
+            bearer, label=f"Env var {env_name!r}", header_safe=True
+        )
         if token_env is not None:
             resolved_token_env = token_env
         else:

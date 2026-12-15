@@ -40,6 +40,10 @@ import httpx
 from pydantic import SecretStr
 
 from mixpanel_headless._internal.auth.account import AccountType, Region
+from mixpanel_headless._internal.auth.credential_text import (
+    normalize_credential_or_config_error,
+)
+from mixpanel_headless._internal.redaction import safe_transport_error
 from mixpanel_headless.exceptions import (
     ConfigError,
     RegionProbeError,
@@ -158,7 +162,10 @@ def probe_region(
                 # Network-layer failure: DNS, TLS, connect refused, etc.
                 # Recorded as status 0 so callers can render it
                 # consistently with HTTP failures in the same table.
-                failure_attempts.append((region, 0, f"{type(exc).__name__}: {exc}"))
+                safe = safe_transport_error(exc, headers)
+                failure_attempts.append(
+                    (region, 0, f"{type(exc).__name__}: {safe.text}")
+                )
                 continue
             if response.status_code == 200:
                 success_attempts.append((region, 200))
@@ -259,17 +266,27 @@ def probe_region_for_credential(
             raise ConfigError(
                 "service_account region probe requires `username` and `secret`."
             )
-        raw = f"{username}:{secret.get_secret_value()}".encode()
+        secret_text = normalize_credential_or_config_error(
+            secret.get_secret_value(),
+            label="Service account secret",
+            header_safe=False,
+        )
+        raw = f"{username}:{secret_text}".encode()
         headers = {"Authorization": f"Basic {base64.b64encode(raw).decode('ascii')}"}
     elif account_type == "oauth_token":
         if token is not None:
-            bearer = token.get_secret_value()
+            bearer = normalize_credential_or_config_error(
+                token.get_secret_value(), label="OAuth token", header_safe=True
+            )
         elif token_env is not None:
             bearer = os.environ.get(token_env, "")
             if not bearer:
                 raise ConfigError(
                     f"--token-env {token_env!r} is unset; cannot probe region."
                 )
+            bearer = normalize_credential_or_config_error(
+                bearer, label=f"Env var {token_env!r}", header_safe=True
+            )
         else:  # pragma: no cover — caller validated upstream
             raise ConfigError(
                 "oauth_token region probe requires `token` or `token_env`."
