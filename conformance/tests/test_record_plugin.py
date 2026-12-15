@@ -18,7 +18,7 @@ import httpx
 import pytest
 from pydantic import BaseModel, ConfigDict, SecretStr
 
-from conformance.record.capture import EntryCallCapture
+from conformance.record.capture import EntryCallCapture, RecordedRequest
 from conformance.record.clock import RecordClock
 from conformance.record.plugin import RecordOptions, RecordSession
 from mixpanel_headless._internal.auth.account import ServiceAccount
@@ -436,6 +436,227 @@ def test_verify_authorization_defers_resolver_backed_session(
     )
     record._verify_authorization("tests/x.py::t", span, snapshot)
     assert record.fatal_error is None
+
+
+class _FixedResolver:
+    """Token resolver stand-in that returns one bearer for every account."""
+
+    def __init__(self, token: str) -> None:
+        """Store the bearer.
+
+        Args:
+            token: The bearer to return.
+        """
+        self._token = token
+
+    def get_browser_token(self, name: str, region: str) -> str:  # noqa: ARG002 — protocol signature
+        """Return the stored bearer for a browser account.
+
+        Args:
+            name: Account name (unused).
+            region: Account region (unused).
+
+        Returns:
+            The stored bearer.
+        """
+        return self._token
+
+    def get_static_token(self, account: object) -> str:  # noqa: ARG002 — protocol signature
+        """Return the stored bearer for a static-token account.
+
+        Args:
+            account: The account (unused).
+
+        Returns:
+            The stored bearer.
+        """
+        return self._token
+
+
+def _inline_token_span(*, token_resolver_injected: bool) -> EntryCallCapture:
+    """Build an entry-call capture bound to an inline ``oauth_token`` session.
+
+    Args:
+        token_resolver_injected: Whether the requesting client had a
+            test-injected token resolver.
+
+    Returns:
+        An :class:`EntryCallCapture` whose session expects
+        ``Bearer placeholder``.
+    """
+    from conformance.record.registry import REGISTRY_BY_API
+    from mixpanel_headless._internal.auth.account import OAuthTokenAccount
+
+    session = Session(
+        account=OAuthTokenAccount(
+            name="resolved", region="us", token=SecretStr("placeholder")
+        ),
+        project=Project(id="12345"),
+    )
+    return EntryCallCapture(
+        index=0,
+        entry=REGISTRY_BY_API["api_client.app_request"],
+        input_encoded={},
+        session=session,
+        workspace_session=None,
+        token_resolver_injected=token_resolver_injected,
+    )
+
+
+def _bearer_snapshot(value: str) -> RecordedRequest:
+    """Build a recorded App API request that carries ``value`` as its auth.
+
+    Args:
+        value: The observed ``authorization`` header value.
+
+    Returns:
+        A :class:`RecordedRequest`.
+    """
+    return RecordedRequest(
+        method="GET",
+        scheme_host="https://mixpanel.com",
+        path="/api/app/projects/12345/dashboards",
+        params={},
+        headers={"authorization": value},
+        content=b"",
+    )
+
+
+def _bare_record_session(tmp_path: Path) -> RecordSession:
+    """Build an inactive record session for direct verification calls.
+
+    Args:
+        tmp_path: Session output directory.
+
+    Returns:
+        A :class:`RecordSession` that was never activated.
+    """
+    return RecordSession(
+        RecordOptions(
+            out_dir=tmp_path, extraction_date="2026-08-14", source_commit="0" * 40
+        )
+    )
+
+
+def test_verify_authorization_excludes_injected_resolver_mismatch(
+    tmp_path: Path,
+) -> None:
+    """A bearer from an injected resolver excludes the capture, not the run.
+
+    Args:
+        tmp_path: Session output directory (unused beyond construction).
+    """
+    record = _bare_record_session(tmp_path)
+    span = _inline_token_span(token_resolver_injected=True)
+    record._verify_authorization(
+        "tests/x.py::t", span, _bearer_snapshot("Bearer from-the-resolver")
+    )
+    assert record.fatal_error is None
+    assert span.excluded_reason == "unserializable_input"
+
+
+def test_verify_authorization_keeps_matching_injected_resolver_capture(
+    tmp_path: Path,
+) -> None:
+    """An injected resolver that returns the session's token keeps the capture.
+
+    Args:
+        tmp_path: Session output directory (unused beyond construction).
+    """
+    record = _bare_record_session(tmp_path)
+    span = _inline_token_span(token_resolver_injected=True)
+    record._verify_authorization(
+        "tests/x.py::t", span, _bearer_snapshot("Bearer placeholder")
+    )
+    assert record.fatal_error is None
+    assert span.excluded_reason is None
+
+
+def test_verify_authorization_rejects_session_mismatch_without_injected_resolver(
+    tmp_path: Path,
+) -> None:
+    """A bearer that differs from the session under the default resolver aborts.
+
+    Args:
+        tmp_path: Session output directory (unused beyond construction).
+    """
+    from conformance.record.capture import RecordingAbortError
+
+    record = _bare_record_session(tmp_path)
+    span = _inline_token_span(token_resolver_injected=False)
+    with pytest.raises(RecordingAbortError):
+        record._verify_authorization(
+            "tests/x.py::t", span, _bearer_snapshot("Bearer from-nowhere")
+        )
+    assert record.fatal_error is not None
+    assert span.excluded_reason is None
+
+
+def test_token_resolver_injected_detects_the_client_resolver() -> None:
+    """Only a client built with a custom token resolver counts as injected."""
+    from conformance.record.plugin import _token_resolver_injected
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+    from mixpanel_headless.workspace import Workspace
+
+    custom = MixpanelAPIClient(
+        session=_make_session(), token_resolver=_FixedResolver("tok")
+    )
+    default = MixpanelAPIClient(session=_make_session())
+    workspace = object.__new__(Workspace)
+    workspace._api_client = custom
+    try:
+        assert _token_resolver_injected(custom, {}) is True
+        assert _token_resolver_injected(default, {}) is False
+        assert _token_resolver_injected(workspace, {}) is True
+        assert _token_resolver_injected(None, {"client": custom}) is True
+        assert _token_resolver_injected(None, {"client": default}) is False
+        assert _token_resolver_injected(None, {}) is False
+        assert _token_resolver_injected(umock.Mock(), {}) is False
+    finally:
+        custom.close()
+        default.close()
+
+
+def test_client_checks_survive_a_patched_client_class(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A test that swaps the client class for a factory does not break capture.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    from conformance.record.plugin import (
+        _library_client_types,
+        _token_resolver_injected,
+    )
+    from mixpanel_headless._internal import api_client as api_client_mod
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+
+    _library_client_types()
+    client = MixpanelAPIClient(
+        session=_make_session(), token_resolver=_FixedResolver("tok")
+    )
+
+    def factory(session: Session, **kwargs: object) -> MixpanelAPIClient:
+        """Stand in for the client class, as a test factory does.
+
+        Args:
+            session: The requested session (unused).
+            **kwargs: The other constructor arguments (unused).
+
+        Returns:
+            The prebuilt client.
+        """
+        del session, kwargs
+        return client
+
+    monkeypatch.setattr(api_client_mod, "MixpanelAPIClient", factory)
+    try:
+        assert RecordSession._is_client_like(client) is True
+        assert RecordSession._sessions_for(client, {}) == (client._session, None)
+        assert _token_resolver_injected(client, {}) is True
+    finally:
+        client.close()
 
 
 def test_reset_test_state_moves_clock_back_to_epoch() -> None:
