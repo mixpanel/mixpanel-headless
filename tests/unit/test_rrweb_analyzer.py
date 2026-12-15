@@ -746,8 +746,12 @@ class TestDescriptionFallbacks:
 _WIDE_CHILD_COUNT = 600_000
 """Children of the wide node in the linear-time tests."""
 
-_WIDE_NODE_SECONDS = 2.0
-"""Time budget for the wide-node tests: a linear walk takes a fraction of it."""
+_WIDE_NODE_SECONDS = 10.0
+"""CPU time budget for the wide-node tests.
+
+A linear walk takes about 0.1 s locally and about 2 s on a slow CI runner
+with coverage. A queue that shifts the whole list takes about 20 s locally.
+"""
 
 
 class _CountingChildren(list[Any]):
@@ -1093,9 +1097,9 @@ class TestDOMTrackerDirect:
                 _full_snapshot(1_000, _document_root()),
                 _mutation(2_000, adds=[{"parentId": 3, "node": wide}]),
             ]
-        start = time.perf_counter()
+        start = time.process_time()
         analyze_events(events)
-        assert time.perf_counter() - start < _WIDE_NODE_SECONDS
+        assert time.process_time() - start < _WIDE_NODE_SECONDS
 
 
 # =============================================================================
