@@ -4,6 +4,179 @@
 a prose snapshot of the committed extraction run.
 
 
+## 2026-12-15 re-pin: stamp `3ac8544` → `276e530` (release 0.6.0: business context on the Platform API, credentials kept out of errors)
+
+The once-per-release re-pin for 0.6.0 (README, "When to re-pin"). The
+stamp is the release commit, `276e5302c5c9287d0440b5778c552973c53a6bd9`
+(PR #301). These PRs reached `main` after the `3ac8544` re-pin (#293):
+
+- PR #295 `feat: move business context to the v1 Platform API` →
+  `76c458dc`
+- PR #297 `ci: remove the unused Claude and Codex workflows` →
+  `31575414` (tooling only)
+- PR #298 `feat(plugin): treat Mixpanel data as untrusted and pre-approve
+  only fixed read-only commands` → `1e9c4a87` (plugin text plus its
+  tests)
+- PR #299 `fix: keep credentials out of error messages` → `1bb55dee`
+- PR #300 `fix(replays): bound the recording text and the DOM walk of
+  the analyzer` → `e53fa4dc`
+- PR #294 `ci: patched PyPI publish action, checkouts without the job
+  token, actions.lock` → `1b172166` (tooling only)
+- PR #301 `Release 0.6.0` → `276e5302`
+
+Two conformance PRs merged before this one, and both change
+`conformance/` only: PR #302 `fix(conformance): record past an injected
+token resolver and a patched client class` → `eee604e0`, and PR #303
+`fix(conformance): exclude a client subclass and the custom header env`
+→ `4663689f`.
+
+### Why `276e530` is the honest stamp
+
+`git diff --quiet 276e530 origin/main -- src tests pyproject.toml
+uv.lock` passes: after the release, only the two conformance PRs reached
+`main`. So `276e530` names the exact library code and locked
+dependencies that this corpus was recorded from. Interpreter and
+`tool_versions` are unchanged from the committed manifest.
+
+### Recorder fixes the extraction needed (PRs #302 and #303)
+
+The new tests of #299 broke the record run in two ways and left five
+vectors that the runner could not replay. The Conformance workflow on
+`main` failed from #299 until #302 merged.
+
+1. **An injected token resolver (#302).**
+   `test_padded_token_is_stripped[static]` gives an `oauth_token`
+   account an inline token and injects a resolver that returns a
+   different one. The session-relative authorization check took the
+   header for a leaked credential and stopped the whole run. A Bearer
+   mismatch on a client whose resolver is not exactly
+   `OnDiskTokenResolver` now excludes the capture as
+   `unserializable_input`. Any other mismatch still stops the run.
+2. **A patched client class (#302).** Two tests replace
+   `api_client.MixpanelAPIClient` with a factory. The recorder imported
+   the class at each call, got the factory, and `isinstance` raised
+   `TypeError` inside the wrapped call. The recorder now reads the
+   client classes once, at activation.
+3. **A test subclass of the client (#303).** `_UncheckedBearerClient`
+   overrides `_get_auth_header` and sends a bearer that the library
+   would strip. The runner rebuilds a plain client, so 3 vectors failed.
+   A call through a strict subclass of `MixpanelAPIClient` is now
+   `unserializable_input`. A `MagicMock(spec=MixpanelAPIClient)` passes
+   `isinstance` and is not a subclass. The first version of the rule
+   missed that and wrongly excluded 393 captures; a measured record run
+   caught it before review.
+4. **The custom header from the environment (#303).** Tests that set
+   `MP_CUSTOM_HEADER_NAME` and `MP_CUSTOM_HEADER_VALUE` expect that
+   value masked in error text, and a vector cannot carry the
+   environment, so 2 vectors failed. These captures join the new
+   `env_custom_header` bucket, which works like `env_base_url_override`.
+
+### Invocation
+
+```bash
+just conformance-record \
+  --mp-record-date=2026-12-15 \
+  --mp-record-commit=276e5302c5c9287d0440b5778c552973c53a6bd9
+uv run python -m conformance.contract.generate_contract \
+  --generated-from 276e5302c5c9287d0440b5778c552973c53a6bd9
+```
+
+All four authored generators (`gen_help_vectors`, `gen_b0_vectors`,
+`gen_replay_analyze_vectors`, `gen_replay_mobile_vectors`), run with
+each bundle's own stamp, produce the committed bundles byte for byte, so
+every authored bundle keeps its stamp. The analyzer bounds of #300 do
+not change the output for these well-formed recordings.
+
+Record run: **12,128 passed, 1 skipped, 579 deselected, 0 failed**
+(11,725 → 12,128). The recorder wrote 3,869 vectors, and no stale bundle
+file was left behind.
+
+### Headline counts (manifest `counts`)
+
+| Field | `3ac8544` | `276e530` | Δ |
+|---|---:|---:|---:|
+| `total` (extracted) | 3,848 | 3,869 | +21 |
+| `by_kind.builder` / `wire` / `validation-error` | 2,150 / 1,607 / 91 | 2,150 / 1,628 / 91 | 0 / +21 / 0 |
+| `with_setup` | 142 | 142 | 0 |
+| authored bundle files | 17 | 17 | 0 |
+| authored vectors | 417 | 417 | 0 |
+
+Every added vector is `wire`. By capability: `entities` +18,
+`data-governance` +2, `auth` +1. `discovery` gains one vector and loses
+one. The other capabilities do not change.
+
+Exclusions: `cli` 721 → 729 (+8), `env_base_url_override` 34 → 39 (+5),
+`env_custom_header` 0 → 11 (new), `hypothesis` 647 → 652 (+5),
+`no_seam_hit` 4,984 → 5,189 (+205), `unserializable_input` 35 → 39 (+4),
+`wire_call_no_transport` 864 → 929 (+65). The other buckets do not
+change. Most of the growth is the new tests of #295 and #299.
+
+### What changed
+
+- **`entities/test_workspace_business_context.jsonl`** +28 −12 lines
+  (net +16 vectors): the move of #295 to the v1 Platform API. By id, 19
+  vectors are new, 3 are gone, and 9 change in place. The new ones are
+  mostly `workspace.get_business_context` (11): the Platform API hosts,
+  the RFC 9457 error mapping, and `updated_at`. `clear_business_context`
+  now sends a `DELETE` in place of an empty `PUT`.
+- **Four new extracted bundles**, 7 vectors in all, from the
+  credential-redaction tests of #299:
+  `auth/test_credential_redaction.jsonl` (1),
+  `data-governance/test_credential_redaction.jsonl` (2, the lookup-table
+  transport errors), `discovery/test_credential_redaction.jsonl` (1),
+  and `entities/test_credential_redaction.jsonl` (3).
+- **Two vectors withdrawn** by the new `env_custom_header` bucket:
+  `discovery/test_api_client.jsonl` loses
+  `test_mp_custom_header_can_override_user_agent`, and
+  `entities/test_settings_headers.jsonl` loses
+  `test_session_headers_take_precedence_over_env_on_collision`. Both
+  replayed only because the runner does not check a header that comes
+  from the environment, so they did not check what their tests are
+  about.
+- **`api-index.json`** does not change.
+- **Contract:** three of the six files change in content.
+  `error-codes.json`, `literal-aliases.json`, and
+  `coverage_overrides.json` do not (stamp only, or no change).
+  - `help-registry.json`: 709 signatures as before. Two changes that
+    **the TypeScript port must follow**: the `BusinessContext`
+    signature gains the keyword-only `updated_at` (#295), and the
+    `Account` alias doc now names
+    `pydantic.TypeAdapter(Account, config=ConfigDict(hide_input_in_errors=True))`
+    (#299).
+  - `tag-universe.json`: `datetime` occurrences 278 → 280, from the
+    `updated_at` vectors. Corpus-derived, not new API.
+  - `model-coverage.json`: the `BusinessContext` golden vector for
+    `clear_business_context` moves from the removed
+    `test_clear_sends_empty_content_put` to its `DELETE` successor.
+
+  Measured structurally, by parsing each file and dropping the
+  `generated_from` keys (see the 0.5.0 entry for why a line diff fails).
+- **Every other extracted bundle** changes only its `source_commit` /
+  `extraction_date` stamp (194 bundle headers plus the manifest).
+
+### Verification
+
+- `uv run pytest conformance/tests -o addopts="" -q` → 670 passed.
+- `uv run pytest conformance/runner -o addopts="" -q` → 4,286 passed
+  (3,869 extracted + 417 authored).
+- `just conformance-stamps` → `stamp check: CLEAN (all stamps reachable
+  from main; stamp moved with content)`.
+- CI drift command (re-extract to `/tmp/re-extract` with the committed
+  stamps and `HYPOTHESIS_PROFILE=ci`, then `conformance.record.diff`) →
+  record run `12,128 passed, 1 skipped, 579 deselected`; `drift check:
+  CLEAN (byte-identical within D8 scope)`.
+- `uv run mypy conformance/` passes.
+- `just conformance-smoke`, run after the re-pin commit → **PASS**:
+  control clean (0 failing), and all 14 sabotage patches apply and are
+  caught. No patch needed a move this time. The run refreshes the
+  committed `conformance/smoke/last-run.json`.
+
+After this PR merges, the TypeScript port sets
+`conformance-runner/corpus.config.json` `sourceCommit` to
+`276e5302c5c9287d0440b5778c552973c53a6bd9` and runs `npm run
+sync:corpus`.
+
+
 ## 2026-11-18 re-pin: stamp `496fc50` → `3ac8544` (release 0.5.0: the credential bridge removed)
 
 The once-per-release re-pin for 0.5.0 (README, "When to re-pin"). The
