@@ -204,8 +204,11 @@ used to stop the whole run on such a capture, because it took the header
 for a leaked credential. The runner always replays with the default
 resolver, so the vector cannot replay. The plugin notes at each
 entry-call open whether the client's `_token_resolver` is the library's
-`OnDiskTokenResolver`. A mismatch on a client without a test-supplied
-resolver still stops the run. Added for the 0.6.0 re-pin, after a
+`OnDiskTokenResolver` (a subclass counts as test-supplied). The
+exception covers a bearer that differs from the session's bearer only.
+Basic authentication never asks the resolver, so a Basic mismatch still
+stops the run, as does a mismatch on a client without a test-supplied
+resolver. Added for the 0.6.0 re-pin, after a
 credential-redaction test gave an `oauth_token` account an inline token
 and a resolver that returns a different one.
 

@@ -592,6 +592,116 @@ def test_verify_authorization_rejects_session_mismatch_without_injected_resolver
     assert span.excluded_reason is None
 
 
+def test_verify_authorization_rejects_non_bearer_mismatch_with_injected_resolver(
+    tmp_path: Path,
+) -> None:
+    """An injected resolver cannot explain a Basic header, so the run still aborts.
+
+    Basic authentication never asks the token resolver, so a foreign Basic
+    value on a service-account session, or a Basic value where the session
+    expects a bearer, keeps the leak check.
+
+    Args:
+        tmp_path: Session output directory (unused beyond construction).
+    """
+    from conformance.record.capture import RecordingAbortError
+    from conformance.record.registry import REGISTRY_BY_API
+
+    service_span = EntryCallCapture(
+        index=0,
+        entry=REGISTRY_BY_API["api_client.app_request"],
+        input_encoded={},
+        session=_make_session(),
+        workspace_session=None,
+        token_resolver_injected=True,
+    )
+    cases = [
+        (service_span, "Basic c29tZW9uZTplbHNl"),
+        (_inline_token_span(token_resolver_injected=True), "Basic c29tZW9uZTplbHNl"),
+    ]
+    for span, observed in cases:
+        record = _bare_record_session(tmp_path)
+        with pytest.raises(RecordingAbortError):
+            record._verify_authorization(
+                "tests/x.py::t", span, _bearer_snapshot(observed)
+            )
+        assert span.excluded_reason is None
+
+
+def _paged_annotation_handler(request: httpx.Request) -> httpx.Response:
+    """Serve one page of annotations with no next cursor.
+
+    Args:
+        request: The incoming request (ignored).
+
+    Returns:
+        A 200 JSON response in the paginated App API shape.
+    """
+    del request
+    return httpx.Response(
+        200,
+        json={
+            "status": "ok",
+            "results": [{"id": 1}],
+            "pagination": {"page_size": 100, "next_cursor": None},
+        },
+    )
+
+
+def test_paginate_all_with_injected_resolver_excludes_instead_of_aborting(
+    record_session: RecordSession,
+) -> None:
+    """``paginate_all(client, ...)`` sees the client that it receives as an argument.
+
+    The receiver is None and the client arrives as an argument, so the
+    resolver check must read the arguments before clients are dropped.
+
+    Args:
+        record_session: The activated record session.
+    """
+    from mixpanel_headless._internal import pagination
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+    from mixpanel_headless._internal.auth.account import OAuthTokenAccount
+
+    session = Session(
+        account=OAuthTokenAccount(
+            name="resolved", region="us", token=SecretStr("placeholder")
+        ),
+        project=Project(id="12345"),
+    )
+    nodeid = "tests/unit/test_fake.py::test_paginate_with_resolver"
+    record_session.begin_test(nodeid, None)
+    with MixpanelAPIClient(
+        session=session,
+        token_resolver=_FixedResolver("from-the-resolver"),
+        _transport=httpx.MockTransport(_paged_annotation_handler),
+    ) as client:
+        items = list(pagination.paginate_all(client, "/projects/12345/annotations/"))
+    record_session.finish_test(nodeid)
+
+    assert items == [{"id": 1}]
+    assert record_session.fatal_error is None
+    call = record_session.captures[-1].entry_calls[0]
+    assert call.entry.api == "pagination.paginate_all"
+    assert call.token_resolver_injected is True
+    assert call.excluded_reason == "unserializable_input"
+
+
+def test_token_resolver_injected_counts_a_default_resolver_subclass() -> None:
+    """A subclass of ``OnDiskTokenResolver`` can return any bearer, so it counts."""
+    from conformance.record.plugin import _token_resolver_injected
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+    from mixpanel_headless._internal.auth.token_resolver import OnDiskTokenResolver
+
+    class _OverridingResolver(OnDiskTokenResolver):
+        """Default resolver subclass that a test could override."""
+
+    with MixpanelAPIClient(
+        session=_make_session(), token_resolver=_OverridingResolver()
+    ) as client:
+        assert _token_resolver_injected(client, {}) is True
+
+
 def test_token_resolver_injected_detects_the_client_resolver() -> None:
     """Only a client built with a custom token resolver counts as injected."""
     from conformance.record.plugin import _token_resolver_injected

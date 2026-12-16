@@ -639,8 +639,9 @@ def _token_resolver_injected(instance: Any, arguments: dict[str, Any]) -> bool:
         arguments: Bound non-self arguments of the call.
 
     Returns:
-        True when the client's ``_token_resolver`` is not the library's
-        ``OnDiskTokenResolver``. False when there is no real client.
+        True when the client's ``_token_resolver`` is not exactly the
+        library's ``OnDiskTokenResolver`` (a subclass counts as injected).
+        False when there is no real client.
     """
     from mixpanel_headless._internal.auth.token_resolver import OnDiskTokenResolver
 
@@ -648,7 +649,8 @@ def _token_resolver_injected(instance: Any, arguments: dict[str, Any]) -> bool:
     if client is None:
         return False
     resolver = getattr(client, "_token_resolver", None)
-    return not isinstance(resolver, OnDiskTokenResolver)
+    # Exact type: a subclass can override how it returns the bearer.
+    return type(resolver) is not OnDiskTokenResolver
 
 
 def _expected_authorization(session: Session) -> str | None:
@@ -1639,7 +1641,10 @@ class RecordSession:
         test-supplied token resolver, that resolver, not the session,
         decides the bearer. A mismatch then excludes the capture as
         ``unserializable_input``, because the runner replays with the
-        default resolver and cannot rebuild the stand-in.
+        default resolver and cannot rebuild the stand-in. The exception
+        covers a bearer that differs from the session's bearer only: Basic
+        authentication never asks the resolver, so any other mismatch still
+        aborts.
 
         Args:
             nodeid: The current test's nodeid (for the error message).
@@ -1659,7 +1664,11 @@ class RecordSession:
             expected = _expected_authorization(session)
             if expected is None or observed == expected:
                 return
-            if span.token_resolver_injected:
+            if (
+                span.token_resolver_injected
+                and expected.startswith("Bearer ")
+                and observed.startswith("Bearer ")
+            ):
                 if span.excluded_reason is None:
                     span.excluded_reason = "unserializable_input"
                 return
