@@ -190,6 +190,13 @@ class TestCapture:
             under them is host-dependent and cannot replay without that
             environment; the classifier excludes the whole test as
             ``env_base_url_override``.
+        env_custom_header: True when ``MP_CUSTOM_HEADER_NAME`` and
+            ``MP_CUSTOM_HEADER_VALUE`` were both non-empty in ``os.environ``
+            at the moment any entry call or transport interaction was
+            captured. That is the library's own rule for adding the header.
+            The library sends the header and masks its value in error text,
+            and a vector cannot carry the environment, so the classifier
+            excludes the whole test as ``env_custom_header``.
         outcome: Final pytest outcome (``passed``/``failed``/``skipped``).
     """
 
@@ -199,6 +206,7 @@ class TestCapture:
     interactions: list[RecordedInteraction] = field(default_factory=list)
     cli_used: bool = False
     env_base_url_override: bool = False
+    env_custom_header: bool = False
     outcome: str = "passed"
 
 

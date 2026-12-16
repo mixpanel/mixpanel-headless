@@ -180,6 +180,15 @@ Runtime-detected buckets that are NOT in the D10 design list:
   it installed; one sweep costs about 170 microseconds, about two
   seconds over a full run. Added at the 2026-11-18 `3ac8544` re-pin,
   where two such vectors failed under the runner.
+- `env_custom_header` — captures taken while `MP_CUSTOM_HEADER_NAME` and
+  `MP_CUSTOM_HEADER_VALUE` were both non-empty, which is the library's own
+  rule for adding the header. The library sends that header and masks its
+  value in error text, and a vector cannot carry the environment. The
+  plugin checks at every entry-call open and every transport interaction,
+  as for `env_base_url_override`, and the classifier withholds every
+  vector from the test. Added for the 0.6.0 re-pin, where two
+  credential-redaction vectors expected `[REDACTED]` and the replay,
+  without the variables, gave the raw value.
 
 `test_local_clock` also grew at that re-pin. It used to cover only a
 module whose `date` attribute a test had mocked, and only for
@@ -195,10 +204,18 @@ used to stop the whole run on such a capture, because it took the header
 for a leaked credential. The runner always replays with the default
 resolver, so the vector cannot replay. The plugin notes at each
 entry-call open whether the client's `_token_resolver` is the library's
-`OnDiskTokenResolver`. A mismatch on a client without a test-supplied
-resolver still stops the run. Added for the 0.6.0 re-pin, after a
+`OnDiskTokenResolver` (a subclass counts as test-supplied). The
+exception covers a bearer that differs from the session's bearer only.
+Basic authentication never asks the resolver, so a Basic mismatch still
+stops the run, as does a mismatch on a client without a test-supplied
+resolver. Added for the 0.6.0 re-pin, after a
 credential-redaction test gave an `oauth_token` account an inline token
 and a resolver that returns a different one.
+
+`unserializable_input` also covers a call made through a test subclass of
+`MixpanelAPIClient`. A subclass can override how a request is built (the
+credential-redaction tests send a bearer that the library itself would
+strip), and the runner rebuilds a plain client.
 
 The plugin reads the `MixpanelAPIClient` and `Workspace` classes once,
 when the session activates, and every client check compares against

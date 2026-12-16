@@ -599,17 +599,34 @@ def _requesting_client(instance: Any, arguments: dict[str, Any]) -> Any:
         arguments: Bound non-self arguments of the call.
 
     Returns:
-        The client, or None when no real client is found (mocks and other
-        stand-ins do not count).
+        The client, or None when no real client is found. A
+        ``MagicMock(spec=MixpanelAPIClient)`` passes ``isinstance`` but does
+        not count; the builder tests wrap one in a real ``Workspace``.
     """
     client_type, workspace_type = _library_client_types()
+
+    def _real(candidate: Any) -> Any:
+        """Return ``candidate`` only when it is a real client, not a mock.
+
+        Args:
+            candidate: A value that passed ``isinstance`` for the client.
+
+        Returns:
+            The client, or None for a ``unittest.mock`` stand-in.
+        """
+        return None if isinstance(candidate, umock.NonCallableMock) else candidate
+
     if isinstance(instance, client_type):
-        return instance
+        return _real(instance)
     if isinstance(instance, workspace_type):
         candidate = getattr(instance, "_api_client", None)
-        return candidate if isinstance(candidate, client_type) else None
+        return _real(candidate) if isinstance(candidate, client_type) else None
     return next(
-        (value for value in arguments.values() if isinstance(value, client_type)),
+        (
+            value
+            for value in arguments.values()
+            if isinstance(value, client_type) and _real(value) is not None
+        ),
         None,
     )
 
@@ -622,8 +639,9 @@ def _token_resolver_injected(instance: Any, arguments: dict[str, Any]) -> bool:
         arguments: Bound non-self arguments of the call.
 
     Returns:
-        True when the client's ``_token_resolver`` is not the library's
-        ``OnDiskTokenResolver``. False when there is no real client.
+        True when the client's ``_token_resolver`` is not exactly the
+        library's ``OnDiskTokenResolver`` (a subclass counts as injected).
+        False when there is no real client.
     """
     from mixpanel_headless._internal.auth.token_resolver import OnDiskTokenResolver
 
@@ -631,7 +649,8 @@ def _token_resolver_injected(instance: Any, arguments: dict[str, Any]) -> bool:
     if client is None:
         return False
     resolver = getattr(client, "_token_resolver", None)
-    return not isinstance(resolver, OnDiskTokenResolver)
+    # Exact type: a subclass can override how it returns the bearer.
+    return type(resolver) is not OnDiskTokenResolver
 
 
 def _expected_authorization(session: Session) -> str | None:
@@ -725,6 +744,46 @@ def _base_url_override_active() -> bool:
     return any(
         os.environ.get(name, "").rstrip("/") for name in _BASE_URL_OVERRIDE_ENV_VARS
     )
+
+
+def _custom_header_env_active() -> bool:
+    """Report whether the library would add the custom header from the env.
+
+    Applies the library's own rule (``MixpanelAPIClient._request_headers``):
+    the header is added only when ``MP_CUSTOM_HEADER_NAME`` and
+    ``MP_CUSTOM_HEADER_VALUE`` are both non-empty. Checked at capture time,
+    because tests set them with ``monkeypatch.setenv`` inside the test body.
+
+    Returns:
+        True when both variables are non-empty; False otherwise.
+    """
+    return bool(
+        os.environ.get("MP_CUSTOM_HEADER_NAME")
+        and os.environ.get("MP_CUSTOM_HEADER_VALUE")
+    )
+
+
+def _client_subclassed(instance: Any, arguments: dict[str, Any]) -> bool:
+    """Detect a call made through a test subclass of ``MixpanelAPIClient``.
+
+    A test subclass can override any method, for example to send a header
+    that the library would never build. The runner rebuilds a plain client
+    from ``call.session``, so the recorded traffic cannot replay.
+
+    Args:
+        instance: The receiver of the wrapped call (any type).
+        arguments: Bound non-self arguments of the call.
+
+    Returns:
+        True when the requesting client is an instance of a strict subclass
+        of ``MixpanelAPIClient``; False for a plain client or no client.
+    """
+    client = _requesting_client(instance, arguments)
+    if client is None:
+        return False
+    client_type, _ = _library_client_types()
+    client_class = type(client)
+    return client_class is not client_type and issubclass(client_class, client_type)
 
 
 def _module_clock_mocked(func: Callable[..., Any]) -> bool:
@@ -1140,6 +1199,8 @@ class RecordSession:
         assert capture is not None  # guarded by the wrapper
         if _base_url_override_active():
             capture.env_base_url_override = True
+        if _custom_header_env_active():
+            capture.env_custom_header = True
         instance: Any = args[0] if (is_method and args) else None
         excluded: str | None = None
         arguments: dict[str, Any] = {}
@@ -1161,6 +1222,9 @@ class RecordSession:
                 else:
                     arguments[name] = value
         session, workspace_session = self._sessions_for(instance, arguments)
+        # The client checks below need a client passed as an argument, which
+        # the next statement drops from ``arguments``.
+        client_arguments = arguments
         arguments = {
             name: value
             for name, value in arguments.items()
@@ -1203,7 +1267,9 @@ class RecordSession:
             workspace_session=workspace_session,
             excluded_reason=excluded,
             client_options=self._client_options_for(instance, arguments),
-            token_resolver_injected=_token_resolver_injected(instance, arguments),
+            token_resolver_injected=_token_resolver_injected(
+                instance, client_arguments
+            ),
         )
         if (
             instance is not None
@@ -1223,6 +1289,13 @@ class RecordSession:
             # ``_StubMeSvc`` pattern) feeds org/project resolution from
             # state no vector can rebuild — replay would fetch /me over
             # the wire instead and diverge (PR-6 replay finding).
+            call.excluded_reason = "unserializable_input"
+        if call.excluded_reason is None and _client_subclassed(
+            instance, client_arguments
+        ):
+            # A test subclass of the client can override how a request is
+            # built (``_UncheckedBearerClient`` sends a header the library
+            # never builds); the runner rebuilds a plain client.
             call.excluded_reason = "unserializable_input"
         call_args, call_kwargs = args, dict(kwargs)
         if call.excluded_reason is None and bound is not None:
@@ -1528,6 +1601,8 @@ class RecordSession:
             return None
         if _base_url_override_active():
             capture.env_base_url_override = True
+        if _custom_header_env_active():
+            capture.env_custom_header = True
         span = (
             self._thread_state.span_stack[-1] if self._thread_state.span_stack else None
         )
@@ -1566,7 +1641,10 @@ class RecordSession:
         test-supplied token resolver, that resolver, not the session,
         decides the bearer. A mismatch then excludes the capture as
         ``unserializable_input``, because the runner replays with the
-        default resolver and cannot rebuild the stand-in.
+        default resolver and cannot rebuild the stand-in. The exception
+        covers a bearer that differs from the session's bearer only: Basic
+        authentication never asks the resolver, so any other mismatch still
+        aborts.
 
         Args:
             nodeid: The current test's nodeid (for the error message).
@@ -1586,7 +1664,11 @@ class RecordSession:
             expected = _expected_authorization(session)
             if expected is None or observed == expected:
                 return
-            if span.token_resolver_injected:
+            if (
+                span.token_resolver_injected
+                and expected.startswith("Bearer ")
+                and observed.startswith("Bearer ")
+            ):
                 if span.excluded_reason is None:
                     span.excluded_reason = "unserializable_input"
                 return

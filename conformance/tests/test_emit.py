@@ -935,6 +935,31 @@ def test_env_base_url_override_unset_capture_unaffected(tmp_path: Path) -> None:
     assert "env_base_url_override" not in manifest["exclusion_details"]
 
 
+def test_env_custom_header_capture_excluded(tmp_path: Path) -> None:
+    """A capture marked ``env_custom_header`` emits no vector at all.
+
+    Args:
+        tmp_path: Output directory for the emit pass.
+    """
+    import json as jsonlib
+
+    wire = _wire_capture("tests/unit/test_credential_redaction.py::test_masked")
+    wire.env_custom_header = True
+    control = _builder_capture("tests/unit/test_fake.py::test_control")
+    captures = [wire, control]
+
+    summary = emit_corpus(
+        captures, [capture.nodeid for capture in captures], _options(tmp_path)
+    )
+
+    assert summary.total_vectors == 1  # the unmarked control only
+    assert summary.exclusions.get("env_custom_header") == 1
+    manifest = jsonlib.loads((tmp_path / "manifest.json").read_text("utf-8"))
+    assert manifest["exclusions"]["env_custom_header"] == 1
+    assert manifest["exclusion_details"]["env_custom_header"] == [wire.nodeid]
+    assert "env_base_url_override" not in manifest["exclusions"]
+
+
 # ---------------------------------------------------------------------------
 # Wire capability table
 # ---------------------------------------------------------------------------

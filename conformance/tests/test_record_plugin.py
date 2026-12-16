@@ -592,6 +592,116 @@ def test_verify_authorization_rejects_session_mismatch_without_injected_resolver
     assert span.excluded_reason is None
 
 
+def test_verify_authorization_rejects_non_bearer_mismatch_with_injected_resolver(
+    tmp_path: Path,
+) -> None:
+    """An injected resolver cannot explain a Basic header, so the run still aborts.
+
+    Basic authentication never asks the token resolver, so a foreign Basic
+    value on a service-account session, or a Basic value where the session
+    expects a bearer, keeps the leak check.
+
+    Args:
+        tmp_path: Session output directory (unused beyond construction).
+    """
+    from conformance.record.capture import RecordingAbortError
+    from conformance.record.registry import REGISTRY_BY_API
+
+    service_span = EntryCallCapture(
+        index=0,
+        entry=REGISTRY_BY_API["api_client.app_request"],
+        input_encoded={},
+        session=_make_session(),
+        workspace_session=None,
+        token_resolver_injected=True,
+    )
+    cases = [
+        (service_span, "Basic c29tZW9uZTplbHNl"),
+        (_inline_token_span(token_resolver_injected=True), "Basic c29tZW9uZTplbHNl"),
+    ]
+    for span, observed in cases:
+        record = _bare_record_session(tmp_path)
+        with pytest.raises(RecordingAbortError):
+            record._verify_authorization(
+                "tests/x.py::t", span, _bearer_snapshot(observed)
+            )
+        assert span.excluded_reason is None
+
+
+def _paged_annotation_handler(request: httpx.Request) -> httpx.Response:
+    """Serve one page of annotations with no next cursor.
+
+    Args:
+        request: The incoming request (ignored).
+
+    Returns:
+        A 200 JSON response in the paginated App API shape.
+    """
+    del request
+    return httpx.Response(
+        200,
+        json={
+            "status": "ok",
+            "results": [{"id": 1}],
+            "pagination": {"page_size": 100, "next_cursor": None},
+        },
+    )
+
+
+def test_paginate_all_with_injected_resolver_excludes_instead_of_aborting(
+    record_session: RecordSession,
+) -> None:
+    """``paginate_all(client, ...)`` sees the client that it receives as an argument.
+
+    The receiver is None and the client arrives as an argument, so the
+    resolver check must read the arguments before clients are dropped.
+
+    Args:
+        record_session: The activated record session.
+    """
+    from mixpanel_headless._internal import pagination
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+    from mixpanel_headless._internal.auth.account import OAuthTokenAccount
+
+    session = Session(
+        account=OAuthTokenAccount(
+            name="resolved", region="us", token=SecretStr("placeholder")
+        ),
+        project=Project(id="12345"),
+    )
+    nodeid = "tests/unit/test_fake.py::test_paginate_with_resolver"
+    record_session.begin_test(nodeid, None)
+    with MixpanelAPIClient(
+        session=session,
+        token_resolver=_FixedResolver("from-the-resolver"),
+        _transport=httpx.MockTransport(_paged_annotation_handler),
+    ) as client:
+        items = list(pagination.paginate_all(client, "/projects/12345/annotations/"))
+    record_session.finish_test(nodeid)
+
+    assert items == [{"id": 1}]
+    assert record_session.fatal_error is None
+    call = record_session.captures[-1].entry_calls[0]
+    assert call.entry.api == "pagination.paginate_all"
+    assert call.token_resolver_injected is True
+    assert call.excluded_reason == "unserializable_input"
+
+
+def test_token_resolver_injected_counts_a_default_resolver_subclass() -> None:
+    """A subclass of ``OnDiskTokenResolver`` can return any bearer, so it counts."""
+    from conformance.record.plugin import _token_resolver_injected
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+    from mixpanel_headless._internal.auth.token_resolver import OnDiskTokenResolver
+
+    class _OverridingResolver(OnDiskTokenResolver):
+        """Default resolver subclass that a test could override."""
+
+    with MixpanelAPIClient(
+        session=_make_session(), token_resolver=_OverridingResolver()
+    ) as client:
+        assert _token_resolver_injected(client, {}) is True
+
+
 def test_token_resolver_injected_detects_the_client_resolver() -> None:
     """Only a client built with a custom token resolver counts as injected."""
     from conformance.record.plugin import _token_resolver_injected
@@ -1281,6 +1391,157 @@ def test_env_base_url_override_unset_leaves_capture_unmarked(
     capture = record_session.captures[-1]
     assert capture.env_base_url_override is False
     assert capture.interactions[0].request.scheme_host == "https://mixpanel.com"
+
+
+def test_env_custom_header_marks_entry_call_capture(
+    record_session: RecordSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An entry call made under the custom header pair marks the capture.
+
+    Args:
+        record_session: The activated record session.
+        monkeypatch: pytest env patcher.
+    """
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+
+    monkeypatch.delenv("MP_CUSTOM_HEADER_NAME", raising=False)
+    monkeypatch.delenv("MP_CUSTOM_HEADER_VALUE", raising=False)
+    nodeid = "tests/unit/test_fake.py::test_custom_header"
+    record_session.begin_test(nodeid, None)
+    # Set INSIDE the test body, as the custom header tests do.
+    monkeypatch.setenv("MP_CUSTOM_HEADER_NAME", "X-Internal-Key")
+    monkeypatch.setenv("MP_CUSTOM_HEADER_VALUE", "internal-1")
+    client = MixpanelAPIClient(
+        session=_make_session(), _transport=httpx.MockTransport(_annotation_handler)
+    )
+    client.list_annotations()
+    record_session.finish_test(nodeid)
+
+    capture = record_session.captures[-1]
+    assert capture.env_custom_header is True
+    assert capture.env_base_url_override is False
+
+
+def test_env_custom_header_marks_raw_transport_capture(
+    record_session: RecordSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raw transport interaction under the custom header pair marks it too.
+
+    Args:
+        record_session: The activated record session.
+        monkeypatch: pytest env patcher.
+    """
+    nodeid = "tests/unit/test_fake.py::test_custom_header_raw"
+    record_session.begin_test(nodeid, None)
+    monkeypatch.setenv("MP_CUSTOM_HEADER_NAME", "X-Internal-Key")
+    monkeypatch.setenv("MP_CUSTOM_HEADER_VALUE", "internal-1")
+    with httpx.Client(transport=httpx.MockTransport(_annotation_handler)) as raw:
+        raw.get("https://mixpanel.com/api/app/projects/12345/annotations/")
+    record_session.finish_test(nodeid)
+
+    capture = record_session.captures[-1]
+    assert capture.env_custom_header is True
+    assert capture.entry_calls == []
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("X-Internal-Key", None), (None, "internal-1"), ("", "internal-1"), ("X", "")],
+    ids=["name-only", "value-only", "empty-name", "empty-value"],
+)
+def test_env_custom_header_incomplete_pair_leaves_capture_unmarked(
+    record_session: RecordSession,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str | None,
+    value: str | None,
+) -> None:
+    """A pair that the library ignores leaves the capture unmarked.
+
+    The library adds the header only when both variables are non-empty, so
+    the recorder applies the same rule.
+
+    Args:
+        record_session: The activated record session.
+        monkeypatch: pytest env patcher.
+        name: ``MP_CUSTOM_HEADER_NAME``, or None for unset.
+        value: ``MP_CUSTOM_HEADER_VALUE``, or None for unset.
+    """
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+
+    for env_name, env_value in (
+        ("MP_CUSTOM_HEADER_NAME", name),
+        ("MP_CUSTOM_HEADER_VALUE", value),
+    ):
+        if env_value is None:
+            monkeypatch.delenv(env_name, raising=False)
+        else:
+            monkeypatch.setenv(env_name, env_value)
+    nodeid = "tests/unit/test_fake.py::test_no_custom_header"
+    record_session.begin_test(nodeid, None)
+    client = MixpanelAPIClient(
+        session=_make_session(), _transport=httpx.MockTransport(_annotation_handler)
+    )
+    client.list_annotations()
+    record_session.finish_test(nodeid)
+
+    assert record_session.captures[-1].env_custom_header is False
+
+
+def test_client_subclass_excludes_the_entry_call(
+    record_session: RecordSession,
+) -> None:
+    """A call on a test subclass of the client is excluded; a plain client is not.
+
+    Args:
+        record_session: The activated record session.
+    """
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+
+    class _SubclassedClient(MixpanelAPIClient):
+        """Test subclass that the runner cannot rebuild."""
+
+    nodeid = "tests/unit/test_fake.py::test_subclassed_client"
+    record_session.begin_test(nodeid, None)
+    for client_class in (_SubclassedClient, MixpanelAPIClient):
+        client = client_class(
+            session=_make_session(),
+            _transport=httpx.MockTransport(_annotation_handler),
+        )
+        client.list_annotations()
+    record_session.finish_test(nodeid)
+
+    subclass_call, plain_call = record_session.captures[-1].entry_calls
+    assert subclass_call.excluded_reason == "unserializable_input"
+    assert plain_call.excluded_reason is None
+
+
+def test_spec_mock_client_is_not_a_requesting_client() -> None:
+    """A ``MagicMock(spec=MixpanelAPIClient)`` passes ``isinstance`` but is no client.
+
+    The builder tests wrap such a mock in a real ``Workspace``. It must not
+    count as a client subclass or as a client with an injected resolver.
+    """
+    from conformance.record.plugin import (
+        _client_subclassed,
+        _requesting_client,
+        _token_resolver_injected,
+    )
+    from mixpanel_headless._internal.api_client import MixpanelAPIClient
+    from mixpanel_headless.workspace import Workspace
+
+    mock_client = umock.MagicMock(spec=MixpanelAPIClient)
+    workspace = object.__new__(Workspace)
+    workspace._api_client = mock_client
+
+    assert isinstance(mock_client, MixpanelAPIClient)
+    for instance, arguments in (
+        (mock_client, {}),
+        (workspace, {}),
+        (None, {"c": mock_client}),
+    ):
+        assert _requesting_client(instance, arguments) is None
+        assert _client_subclassed(instance, arguments) is False
+        assert _token_resolver_injected(instance, arguments) is False
 
 
 class _OpenModel(BaseModel):
