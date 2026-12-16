@@ -1,0 +1,35 @@
+name: Plumber
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  plumber:
+    name: Plumber
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      actions: read # Plumber reads the workflow states and one run log to check the token scopes
+      security-events: write # to upload the SARIF report to code scanning
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Plumber
+        uses: getplumber/plumber@5af465042dd0f62daaecc670b7cae4c32100179e # v0.7.38
+        with:
+          min-points: 85
+          # pull requests from forks get a read-only token, the SARIF upload would be refused
+          upload-sarif: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}

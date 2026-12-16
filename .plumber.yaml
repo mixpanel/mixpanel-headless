@@ -1,0 +1,10 @@
+# Plumber configuration: the built-in defaults, with the change below.
+extends: plumber:default
+
+github:
+  controls:
+    tagMustBeProtected:
+      # Release tags are v*, and the repository's tag ruleset covers that pattern.
+      # The default asks for a ruleset on all tags instead.
+      namePatterns:
+        - v*
