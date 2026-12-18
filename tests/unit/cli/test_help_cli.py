@@ -16,7 +16,6 @@ import json
 import os
 from pathlib import Path
 
-import click
 import pytest
 import typer
 from typer.testing import CliRunner
@@ -388,7 +387,7 @@ class TestExitCodes:
             """Raise a domain error that bypassed the command's own handler."""
             raise HelpDomainError("Workspace", domain="nope", domains=("a",))
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             _escaped()
         assert exc.value.exit_code == ExitCode.NOT_FOUND
 
@@ -400,7 +399,7 @@ class TestExitCodes:
             """Raise a lookup miss for the decorator to map."""
             raise HelpLookupError("nope", suggestions=("Filter",))
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             _miss()
         assert exc.value.exit_code == ExitCode.NOT_FOUND
 
@@ -452,15 +451,11 @@ class TestFlags:
         assert result.exit_code == 2
         assert "table" in result.stderr
 
-    def test_format_choices_come_from_help_formats(self) -> None:
+    def test_format_choices_come_from_help_formats(self, runner: CliRunner) -> None:
         """The ``--format`` choices are exactly the library's ``HELP_FORMATS``."""
-        command = typer.main.get_command(app)
-        assert isinstance(command, click.Group)
-        help_cmd = command.get_command(click.Context(command), "help")
-        assert help_cmd is not None
-        option = next(p for p in help_cmd.params if "--format" in p.opts)
-        assert isinstance(option.type, click.Choice)
-        assert list(option.type.choices) == list(HELP_FORMATS)
+        result = runner.invoke(app, ["help", "--help"])
+        assert result.exit_code == 0, result.output
+        assert "|".join(HELP_FORMATS) in result.output
 
     def test_command_help(self, runner: CliRunner) -> None:
         """``mp help --help`` documents the flags."""

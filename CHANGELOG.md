@@ -5,6 +5,20 @@ loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 this project follows semver but is currently pre-1.0, so minor versions
 may include API changes.
 
+## Unreleased
+
+### Fixed
+
+- The `mp` CLI starts with Typer 0.29 and later. Typer 0.29 removed the
+  `click_type=` argument of `typer.Option`, so a fresh install that
+  resolved it failed on every command with `TypeError: Option() got an
+  unexpected keyword argument 'click_type'`. The `--format` options and
+  `business-context --level` are now declared with `Literal` types, and
+  they accept and reject the same values as before. Typer 0.29 shows the
+  choices in `--help` as `<json|table|…>` instead of `[json|table|…]`.
+  The minimum Typer version rises from 0.12 to 0.19, the first release
+  that supports `Literal` options.
+
 ## 0.6.0 — 2026-12-15
 
 Minor release with breaking changes to business context and to credential

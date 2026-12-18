@@ -150,11 +150,10 @@ class TestGet:
     def test_invalid_level_exits_2(self, mock_get_ws: MagicMock) -> None:
         """Bogus --level value exits with Click's usage error code (2).
 
-        ``--level`` is now a ``click.Choice`` so Click validates it
+        ``--level`` is a ``Literal`` choice, so Click validates it
         before our handler runs and exits with its standard usage-error
         code 2 (``UsageError`` → ``SystemExit(2)``), matching every
-        other ``click.Choice``-validated option in the CLI (e.g.
-        ``--format``).
+        other choice-validated option in the CLI (e.g. ``--format``).
         """
         mock_get_ws.return_value = MagicMock()
 

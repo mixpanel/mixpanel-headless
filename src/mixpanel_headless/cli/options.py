@@ -8,23 +8,20 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-import click
 import typer
 
 # Output format type for formatting command output
 OutputFormat = Literal["json", "jsonl", "table", "csv", "plain"]
 
 # Reusable Annotated type for --format option
-# Used by all commands that produce output
-# Uses str + click.Choice for Typer compatibility across versions
-# (Literal types cause RuntimeError on older Typer versions)
+# Used by all commands that produce output. Typer turns the Literal into a
+# Click choice (supported from Typer 0.19; ``click_type=`` was removed in 0.29).
 FormatOption = Annotated[
-    str,
+    OutputFormat,
     typer.Option(
         "--format",
         "-f",
         help="Output format.",
-        click_type=click.Choice(["json", "jsonl", "table", "csv", "plain"]),
     ),
 ]
 
