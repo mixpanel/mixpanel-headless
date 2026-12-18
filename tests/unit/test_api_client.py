@@ -795,6 +795,130 @@ class TestEventExport:
 # =============================================================================
 
 
+class TestUnauthorizedMessages:
+    """A 401 names the fix that fits the account type and the endpoint."""
+
+    @staticmethod
+    def _browser_session() -> Session:
+        """Build a Session for an ``oauth_browser`` account named ``alice``."""
+        from mixpanel_headless._internal.auth.account import OAuthBrowserAccount
+        from mixpanel_headless._internal.auth.session import Project
+
+        account = OAuthBrowserAccount(
+            name="alice", region="us", default_project="12345"
+        )
+        return Session(account=account, project=Project(id="12345"))
+
+    @staticmethod
+    def _browser_client(
+        handler: Callable[[httpx.Request], httpx.Response],
+    ) -> MixpanelAPIClient:
+        """Build a client for the ``alice`` browser account with a stub token."""
+        from mixpanel_headless._internal.auth.account import (
+            OAuthTokenAccount,
+            Region,
+            TokenResolver,
+        )
+
+        class _StubResolver(TokenResolver):
+            """Return a fixed bearer for any browser account."""
+
+            def get_browser_token(self, name: str, region: Region) -> str:
+                """Return a fixed test bearer."""
+                return "browser-token"
+
+            def get_static_token(
+                self, account: OAuthTokenAccount
+            ) -> str:  # pragma: no cover
+                """Not used by browser accounts."""
+                raise AssertionError("static token path should not be hit")
+
+        return MixpanelAPIClient(
+            session=TestUnauthorizedMessages._browser_session(),
+            token_resolver=_StubResolver(),
+            _transport=httpx.MockTransport(handler),
+        )
+
+    @staticmethod
+    def _unauthorized(_request: httpx.Request) -> httpx.Response:
+        """Answer every request with the export endpoint's real 401 body."""
+        return httpx.Response(
+            401,
+            text=(
+                "To authenticate using HTTP Basic Auth you must pass your API "
+                "secret in the HTTP Authorization header."
+            ),
+        )
+
+    def test_service_account_export_keeps_credential_hint(
+        self, test_credentials: Session
+    ) -> None:
+        """A service account's export 401 still points at username and secret."""
+        with (
+            create_mock_client(test_credentials, self._unauthorized) as client,
+            pytest.raises(AuthenticationError) as exc,
+        ):
+            list(client.export_events("2024-01-01", "2024-01-01"))
+        assert "Check username, secret, and project_id" in exc.value.message
+
+    def test_browser_account_export_explains_service_account_requirement(self) -> None:
+        """Export refuses OAuth, so the 401 says a service account is required."""
+        with (
+            self._browser_client(self._unauthorized) as client,
+            pytest.raises(AuthenticationError) as exc,
+        ):
+            list(client.export_events("2024-01-01", "2024-01-01"))
+        message = exc.value.message
+        assert "service account" in message
+        assert "'alice'" in message
+        assert "username, secret" not in message
+
+    def test_token_account_export_explains_service_account_requirement(self) -> None:
+        """An ``oauth_token`` account gets the same export guidance."""
+        session = make_session(project_id="12345", region="us", oauth_token="tok")
+        with (
+            create_mock_client(session, self._unauthorized) as client,
+            pytest.raises(AuthenticationError) as exc,
+        ):
+            list(client.export_events("2024-01-01", "2024-01-01"))
+        assert "service account" in exc.value.message
+        assert "username, secret" not in exc.value.message
+
+    def test_browser_account_other_401_suggests_login(self) -> None:
+        """Outside export, a browser account's 401 says to sign in again."""
+        with (
+            self._browser_client(self._unauthorized) as client,
+            pytest.raises(AuthenticationError) as exc,
+        ):
+            client.request("GET", "https://mixpanel.com/api/app/test")
+        message = exc.value.message
+        assert "mp account login alice" in message
+        assert "username, secret" not in message
+
+    def test_token_account_other_401_points_at_the_token(self) -> None:
+        """Outside export, a static-token account's 401 points at the token."""
+        session = make_session(project_id="12345", region="us", oauth_token="tok")
+        with (
+            create_mock_client(session, self._unauthorized) as client,
+            pytest.raises(AuthenticationError) as exc,
+        ):
+            client.request("GET", "https://mixpanel.com/api/app/test")
+        message = exc.value.message
+        assert "token" in message
+        assert "username, secret" not in message
+
+    def test_service_account_other_401_keeps_credential_hint(
+        self, test_credentials: Session
+    ) -> None:
+        """Outside export, a service account's 401 message is unchanged."""
+        with (
+            create_mock_client(test_credentials, self._unauthorized) as client,
+            pytest.raises(AuthenticationError) as exc,
+        ):
+            client.request("GET", "https://mixpanel.com/api/app/test")
+        assert "Check username, secret, and project_id" in exc.value.message
+
+
 class TestSegmentation:
     """Test segmentation queries (US4)."""
 

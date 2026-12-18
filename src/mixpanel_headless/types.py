@@ -3871,25 +3871,86 @@ class Annotation(BaseModel):
     """Associated tags."""
 
 
+_ANNOTATION_DATE_RE = re.compile(
+    r"(?P<day>\d{4}-\d{2}-\d{2})(?:[T ](?P<hm>\d{2}:\d{2})(?::(?P<s>\d{2}))?)?"
+)
+"""``YYYY-MM-DD``, optionally followed by ``HH:MM`` or ``HH:MM:SS`` after a space or ``T``."""
+
+_ANNOTATION_DATE_HELP = (
+    "use YYYY-MM-DD, YYYY-MM-DD HH:MM:SS, or YYYY-MM-DDTHH:MM:SS "
+    "(seconds optional), in the project's timezone, without a UTC offset"
+)
+"""The accepted annotation date forms, quoted in the validation error."""
+
+
+def _normalize_annotation_date(value: str) -> str:
+    """Convert an accepted annotation date to the API's ``%Y-%m-%d %H:%M:%S``.
+
+    The annotations API accepts only ``%Y-%m-%d %H:%M:%S``; it rejects a bare
+    date and the ISO ``T`` separator. A missing time is midnight, and missing
+    seconds are ``:00``. The time is wall-clock time in the project's
+    timezone, so a UTC offset is rejected rather than dropped.
+
+    Args:
+        value: The date as given, with surrounding whitespace allowed.
+
+    Returns:
+        The same moment as ``%Y-%m-%d %H:%M:%S``.
+
+    Raises:
+        ValueError: The value is not an accepted form or not a real date and time.
+    """
+    text = value.strip()
+    match = _ANNOTATION_DATE_RE.fullmatch(text)
+    if match is None:
+        raise ValueError(f"unsupported date {value!r}: {_ANNOTATION_DATE_HELP}")
+    stamp = f"{match['day']} {match['hm'] or '00:00'}:{match['s'] or '00'}"
+    try:
+        return datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+    except ValueError:
+        raise ValueError(f"invalid date {value!r}: {_ANNOTATION_DATE_HELP}") from None
+
+
 class CreateAnnotationParams(BaseModel):
     """Parameters for creating a new annotation.
 
     Attributes:
-        date: Date string in ``%Y-%m-%d %H:%M:%S`` format (required).
+        date: Date, or date and time, in the project's timezone (required).
+            Accepts ``YYYY-MM-DD``, ``YYYY-MM-DD HH:MM:SS``, and the ISO
+            ``YYYY-MM-DDTHH:MM:SS``, with seconds optional. It is stored as
+            ``%Y-%m-%d %H:%M:%S``, the only form the API accepts.
         description: Annotation text (max 512 characters, required).
         tags: Tag IDs to associate.
         user_id: Creator user ID.
 
     Example:
         ```python
-        params = CreateAnnotationParams(
-            date="2026-03-31 00:00:00", description="v2.5 release"
-        )
+        params = CreateAnnotationParams(date="2026-03-31", description="v2.5 release")
+        params.date
+        # "2026-03-31 00:00:00"
         ```
     """
 
     date: str
-    """Date string in ``%Y-%m-%d %H:%M:%S`` format."""
+    """Date as ``%Y-%m-%d %H:%M:%S`` (normalized from the accepted forms)."""
+
+    @field_validator("date")
+    @classmethod
+    def _normalize_date(cls, value: str) -> str:
+        """Normalize ``date`` to the API's ``%Y-%m-%d %H:%M:%S``.
+
+        Args:
+            value: The date as given.
+
+        Returns:
+            The date as ``%Y-%m-%d %H:%M:%S``.
+
+        Raises:
+            ValueError: The date is not an accepted form.
+        """
+        return _normalize_annotation_date(value)
 
     description: str = Field(max_length=512)
     """Annotation text (max 512 characters)."""
