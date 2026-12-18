@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 from typer.testing import CliRunner
@@ -77,14 +78,37 @@ class TestChoiceOptionsStillValidate:
 
     @pytest.mark.parametrize("fmt", ["json", "jsonl", "table", "csv", "plain"])
     def test_format_option_accepts_each_choice(
-        self, cli_runner: CliRunner, fmt: str
+        self, cli_runner: CliRunner, mock_workspace: MagicMock, fmt: str
     ) -> None:
-        """Every documented ``--format`` value gets past argument parsing."""
-        result = cli_runner.invoke(
-            app, ["inspect", "events", "--format", fmt, "--help"]
-        )
+        """Every documented ``--format`` value runs the command and prints its data."""
+        with patch(
+            "mixpanel_headless.cli.commands.inspect.get_workspace",
+            return_value=mock_workspace,
+        ):
+            result = cli_runner.invoke(app, ["inspect", "events", "--format", fmt])
 
-        assert result.exit_code == 0
+        assert result.exit_code == 0, result.output
+        assert "Event1" in result.output
+
+    @pytest.mark.parametrize("level", ["organization", "project"])
+    def test_level_option_passes_each_choice_to_workspace(
+        self, cli_runner: CliRunner, level: str
+    ) -> None:
+        """Each ``--level`` value reaches ``get_business_context`` unchanged."""
+        workspace = MagicMock()
+        workspace.get_business_context.return_value.model_dump.return_value = {}
+        with patch(
+            "mixpanel_headless.cli.commands.business_context.get_workspace",
+            return_value=workspace,
+        ):
+            result = cli_runner.invoke(
+                app, ["business-context", "get", "--level", level, "-f", "json"]
+            )
+
+        assert result.exit_code == 0, result.output
+        workspace.get_business_context.assert_called_once_with(
+            level=level, organization_id=None
+        )
 
     def test_level_option_rejects_unknown_value(self, cli_runner: CliRunner) -> None:
         """``business-context --level`` rejects a value outside its choices."""

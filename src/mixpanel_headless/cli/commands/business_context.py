@@ -42,7 +42,8 @@ business_context_app = typer.Typer(
 
 # ``LevelOption`` mirrors ``cli/options.py::FormatOption``: a ``Literal`` that
 # Typer turns into a Click choice, so Click validates the value and ``--help``
-# shows ``[organization|project]``.
+# lists both choices (``[organization|project]`` before Typer 0.29,
+# ``<organization|project>`` from 0.29).
 LevelOption = Annotated[
     Literal["organization", "project"],
     typer.Option(
