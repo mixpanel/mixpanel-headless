@@ -19,9 +19,8 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal
 
-import click
 import typer
 
 from mixpanel_headless.cli.options import FormatOption, JqOption
@@ -41,17 +40,15 @@ business_context_app = typer.Typer(
 )
 
 
-# ``LevelOption`` mirrors the codebase pattern in ``cli/options.py::FormatOption``:
-# accept a ``str`` with ``click_type=click.Choice([...])`` so Click validates the
-# value and produces nice ``--help`` like ``[organization|project]``. We use
-# this here rather than a Python ``Enum`` because some Typer versions raise on
-# ``Literal`` annotations and the project already standardizes on ``click.Choice``.
+# ``LevelOption`` mirrors ``cli/options.py::FormatOption``: a ``Literal`` that
+# Typer turns into a Click choice, so Click validates the value and ``--help``
+# lists both choices (``[organization|project]`` before Typer 0.29,
+# ``<organization|project>`` from 0.29).
 LevelOption = Annotated[
-    str,
+    Literal["organization", "project"],
     typer.Option(
         "--level",
         help="Which scope to operate on.",
-        click_type=click.Choice(["organization", "project"]),
     ),
 ]
 
@@ -145,13 +142,10 @@ def business_context_get(
         format: Output format.
         jq_filter: Optional jq filter expression.
     """
-    # ``LevelOption`` (click.Choice) guarantees one of the two literals at
-    # runtime, so the cast is safe.
-    typed_level = cast("Literal['organization', 'project']", level)
     workspace = get_workspace(ctx)
-    with status_spinner(ctx, f"Fetching {typed_level} business context..."):
+    with status_spinner(ctx, f"Fetching {level} business context..."):
         result = workspace.get_business_context(
-            level=typed_level,
+            level=level,
             organization_id=organization_id,
         )
     output_result(ctx, result.model_dump(), format=format, jq_filter=jq_filter)
@@ -205,13 +199,12 @@ def business_context_set(
         format: Output format.
         jq_filter: Optional jq filter expression.
     """
-    typed_level = cast("Literal['organization', 'project']", level)
     payload = _read_set_content(content, file)
     workspace = get_workspace(ctx)
-    with status_spinner(ctx, f"Updating {typed_level} business context..."):
+    with status_spinner(ctx, f"Updating {level} business context..."):
         result = workspace.set_business_context(
             payload,
-            level=typed_level,
+            level=level,
             organization_id=organization_id,
         )
     output_result(ctx, result.model_dump(), format=format, jq_filter=jq_filter)
@@ -242,11 +235,10 @@ def business_context_clear(
         format: Output format.
         jq_filter: Optional jq filter expression.
     """
-    typed_level = cast("Literal['organization', 'project']", level)
     workspace = get_workspace(ctx)
-    with status_spinner(ctx, f"Clearing {typed_level} business context..."):
+    with status_spinner(ctx, f"Clearing {level} business context..."):
         result = workspace.clear_business_context(
-            level=typed_level,
+            level=level,
             organization_id=organization_id,
         )
     output_result(ctx, result.model_dump(), format=format, jq_filter=jq_filter)

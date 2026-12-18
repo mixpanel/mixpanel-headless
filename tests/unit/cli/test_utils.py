@@ -6,7 +6,6 @@ import json
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import click.exceptions
 import pytest
 import typer
 
@@ -83,7 +82,7 @@ class TestHandleErrors:
         def auth_fail() -> None:
             raise AuthenticationError("Invalid credentials")
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             auth_fail()
         assert exc.value.exit_code == ExitCode.AUTH_ERROR
 
@@ -94,7 +93,7 @@ class TestHandleErrors:
         def account_fail() -> None:
             raise AccountNotFoundError("test_account", ["production", "staging"])
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             account_fail()
         assert exc.value.exit_code == ExitCode.NOT_FOUND
 
@@ -105,7 +104,7 @@ class TestHandleErrors:
         def account_exists() -> None:
             raise AccountExistsError("production")
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             account_exists()
         assert exc.value.exit_code == ExitCode.GENERAL_ERROR
 
@@ -116,7 +115,7 @@ class TestHandleErrors:
         def rate_limit() -> None:
             raise RateLimitError("Too many requests", retry_after=60)
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             rate_limit()
         assert exc.value.exit_code == ExitCode.RATE_LIMIT
 
@@ -127,7 +126,7 @@ class TestHandleErrors:
         def query_fail() -> None:
             raise QueryError("Invalid query", status_code=400)
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             query_fail()
         assert exc.value.exit_code == ExitCode.INVALID_ARGS
 
@@ -138,7 +137,7 @@ class TestHandleErrors:
         def config_fail() -> None:
             raise ConfigError("Invalid config")
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             config_fail()
         assert exc.value.exit_code == ExitCode.GENERAL_ERROR
 
@@ -149,7 +148,7 @@ class TestHandleErrors:
         def generic_fail() -> None:
             raise MixpanelHeadlessError("Something went wrong")
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             generic_fail()
         assert exc.value.exit_code == ExitCode.GENERAL_ERROR
 
@@ -175,7 +174,7 @@ class TestHandleErrors:
                 response_body={"error": "Service temporarily unavailable"},
             )
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             server_fail()
         assert exc.value.exit_code == ExitCode.GENERAL_ERROR
 
@@ -193,7 +192,7 @@ class TestHandleErrors:
                 request_url="https://api.mixpanel.com/query/segmentation",
             )
 
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             server_fail()
 
         captured = capsys.readouterr()
@@ -218,7 +217,7 @@ class TestHandleErrors:
                 max_days=100,
             )
 
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             date_range_fail()
 
         captured = capsys.readouterr()
@@ -244,7 +243,7 @@ class TestHandleErrors:
                 response_body={"error": "Unauthorized"},
             )
 
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             auth_fail()
 
         captured = capsys.readouterr()
@@ -265,7 +264,7 @@ class TestHandleErrors:
                 request_params={"event": "NonExistent"},
             )
 
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             query_fail()
 
         captured = capsys.readouterr()
@@ -287,7 +286,7 @@ class TestHandleErrors:
                 request_body={"title": "Revenue", "description": "debug-context"},
             )
 
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             create_fail()
 
         captured = capsys.readouterr()
@@ -318,7 +317,7 @@ class TestHandleErrors:
                 },
             )
 
-        with pytest.raises(click.exceptions.Exit) as exc_info:
+        with pytest.raises(typer.Exit) as exc_info:
             create_fail()
 
         assert exc_info.value.exit_code == ExitCode.INVALID_ARGS
@@ -364,7 +363,7 @@ class TestHandleErrors:
                 },
             )
 
-        with pytest.raises(click.exceptions.Exit) as exc_info:
+        with pytest.raises(typer.Exit) as exc_info:
             create_fail()
 
         assert exc_info.value.exit_code == ExitCode.INVALID_ARGS
@@ -391,7 +390,7 @@ class TestHandleErrors:
                 request_body={"title": "Revenue", "description": "debug-context"},
             )
 
-        with pytest.raises(click.exceptions.Exit) as exc_info:
+        with pytest.raises(typer.Exit) as exc_info:
             create_fail()
 
         assert exc_info.value.exit_code == ExitCode.INVALID_ARGS
@@ -414,7 +413,7 @@ class TestHandleErrors:
                 request_url="https://api.mixpanel.com/query/segmentation?project_id=123",
             )
 
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             rate_limited()
 
         captured = capsys.readouterr()
@@ -437,7 +436,7 @@ class TestHandleErrors:
                 project_id="3018488",
             )
 
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             rate_limited()
 
         captured = capsys.readouterr()
@@ -453,7 +452,7 @@ class TestHandleErrors:
         def rate_limited() -> None:
             raise RateLimitError("Rate limit exceeded")
 
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             rate_limited()
 
         captured = capsys.readouterr()
@@ -472,7 +471,7 @@ class TestHandleErrors:
                 response_body={"error": "Permission denied"},
             )
 
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             permission_denied()
 
         captured = capsys.readouterr()
@@ -499,7 +498,7 @@ class TestHandleErrors:
                 response_body={"error": "Permission denied"},
             )
 
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             permission_denied()
 
         captured = capsys.readouterr()
@@ -519,7 +518,7 @@ class TestHandleErrors:
                 similar_events=["Sign Up", "SignUp Complete", "signup_clicked"],
             )
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             event_not_found()
 
         assert exc.value.exit_code == ExitCode.NOT_FOUND
@@ -952,7 +951,7 @@ class TestApplyJqFilterErrors:
     def test_invalid_json_input_raises_exit(self) -> None:
         """Test that invalid JSON input raises typer.Exit with clean message."""
         invalid_json = "not valid json {"
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             _apply_jq_filter(invalid_json, ".")
         assert exc.value.exit_code == ExitCode.INVALID_ARGS
 
@@ -961,7 +960,7 @@ class TestApplyJqFilterErrors:
     ) -> None:
         """Test that invalid JSON error message is helpful."""
         invalid_json = '{"unclosed": '
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             _apply_jq_filter(invalid_json, ".")
 
         captured = capsys.readouterr()
@@ -970,7 +969,7 @@ class TestApplyJqFilterErrors:
     def test_invalid_syntax_raises_exit(self) -> None:
         """Test that invalid jq syntax raises typer.Exit (T016)."""
         json_str = '{"name": "test"}'
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             _apply_jq_filter(json_str, ".name |")  # Incomplete pipe
         assert exc.value.exit_code == ExitCode.INVALID_ARGS
 
@@ -979,7 +978,7 @@ class TestApplyJqFilterErrors:
     ) -> None:
         """Test that error message contains 'jq' for context (T017)."""
         json_str = '{"name": "test"}'
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             _apply_jq_filter(json_str, ".name |")
 
         captured = capsys.readouterr()
@@ -988,14 +987,14 @@ class TestApplyJqFilterErrors:
     def test_invalid_syntax_exits_with_invalid_args(self) -> None:
         """Test that syntax error exits with ExitCode.INVALID_ARGS (T018)."""
         json_str = "[1, 2, 3]"
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             _apply_jq_filter(json_str, ".[")  # Unclosed bracket
         assert exc.value.exit_code == ExitCode.INVALID_ARGS
 
     def test_unknown_function_error(self) -> None:
         """Test error for unknown jq function."""
         json_str = '{"x": 1}'
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             _apply_jq_filter(json_str, "nonexistent_function")
         assert exc.value.exit_code == ExitCode.INVALID_ARGS
 
@@ -1008,7 +1007,7 @@ class TestOutputResultFormatValidation:
         ctx = MagicMock(spec=typer.Context)
         ctx.obj = {}
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             output_result(ctx, {"name": "test"}, format="table", jq_filter=".")
         assert exc.value.exit_code == ExitCode.INVALID_ARGS
 
@@ -1017,7 +1016,7 @@ class TestOutputResultFormatValidation:
         ctx = MagicMock(spec=typer.Context)
         ctx.obj = {}
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             output_result(ctx, [{"name": "test"}], format="csv", jq_filter=".")
         assert exc.value.exit_code == ExitCode.INVALID_ARGS
 
@@ -1026,7 +1025,7 @@ class TestOutputResultFormatValidation:
         ctx = MagicMock(spec=typer.Context)
         ctx.obj = {}
 
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             output_result(ctx, ["item1"], format="plain", jq_filter=".")
         assert exc.value.exit_code == ExitCode.INVALID_ARGS
 
@@ -1037,7 +1036,7 @@ class TestOutputResultFormatValidation:
         ctx = MagicMock(spec=typer.Context)
         ctx.obj = {}
 
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             output_result(ctx, {"x": 1}, format="table", jq_filter=".")
 
         captured = capsys.readouterr()
@@ -1087,7 +1086,7 @@ class TestApplyJqFilterRuntimeErrors:
     def test_runtime_error_index_dict_as_array(self) -> None:
         """Test runtime error when indexing dict as array (T029)."""
         json_str = '{"name": "test"}'
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             _apply_jq_filter(json_str, ".[0]")  # Can't index dict with number
         assert exc.value.exit_code == ExitCode.INVALID_ARGS
 
@@ -1096,7 +1095,7 @@ class TestApplyJqFilterRuntimeErrors:
     ) -> None:
         """Test that runtime error message is helpful (T030)."""
         json_str = '{"name": "test"}'
-        with pytest.raises(click.exceptions.Exit):
+        with pytest.raises(typer.Exit):
             _apply_jq_filter(json_str, ".[0]")
 
         captured = capsys.readouterr()
@@ -1106,7 +1105,7 @@ class TestApplyJqFilterRuntimeErrors:
     def test_runtime_error_exits_with_invalid_args(self) -> None:
         """Test runtime error exits with ExitCode.INVALID_ARGS (T031)."""
         json_str = '"just a string"'
-        with pytest.raises(click.exceptions.Exit) as exc:
+        with pytest.raises(typer.Exit) as exc:
             _apply_jq_filter(json_str, ".missing.path")  # Can't access on string
         assert exc.value.exit_code == ExitCode.INVALID_ARGS
 

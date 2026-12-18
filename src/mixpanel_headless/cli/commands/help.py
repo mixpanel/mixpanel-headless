@@ -31,12 +31,10 @@ Exit codes:
 from __future__ import annotations
 
 import json
-from typing import Annotated, NoReturn, cast
+from typing import Annotated, NoReturn
 
-import click
 import typer
 
-from mixpanel_headless._internal.help.models import HELP_FORMATS
 from mixpanel_headless.cli.utils import ExitCode, _apply_jq_filter, handle_errors
 from mixpanel_headless.exceptions import HelpDomainError, HelpLookupError
 from mixpanel_headless.reference import (
@@ -48,12 +46,11 @@ from mixpanel_headless.reference import (
 )
 
 HelpFormatOption = Annotated[
-    str,
+    HelpFormat,
     typer.Option(
         "--format",
         "-f",
         help="Output format (default text).",
-        click_type=click.Choice(list(HELP_FORMATS)),
     ),
 ]
 """``-f/--format`` restricted to the library's help formats."""
@@ -184,7 +181,7 @@ def help_command(
     if jq is not None and format != "json":
         _fail("--jq requires --format json", ExitCode.INVALID_ARGS)
 
-    fmt = cast(HelpFormat, format)
+    fmt = format
     text = " ".join(query or ())
     mode, payload = parse_query(text)
 
