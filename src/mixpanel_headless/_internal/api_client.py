@@ -1069,6 +1069,45 @@ class MixpanelAPIClient:
             f"Unknown Account variant: {type(account).__name__}"
         )
 
+    def _unauthorized_message(self, *, export: bool = False) -> str:
+        """Explain a 401 in terms of the account type that made the request.
+
+        A service account keeps the original hint. An OAuth account gets a
+        hint it can act on: the raw event export endpoint accepts only
+        service-account (Basic Auth) credentials and refuses every OAuth
+        bearer, and elsewhere a 401 means the token has expired or lacks
+        access. The message names the account, never the token.
+
+        Args:
+            export: The 401 came from the raw event export endpoint.
+
+        Returns:
+            The message for the ``AuthenticationError``.
+        """
+        account = self._session.account
+        if isinstance(account, ServiceAccount):
+            return "Invalid credentials. Check username, secret, and project_id."
+        if export:
+            return (
+                "Mixpanel's raw event export accepts only service-account "
+                f"credentials, so it refused the OAuth login of account "
+                f"'{account.name}'. To stream events, use a service account: "
+                "set MP_USERNAME and MP_SECRET and run `mp login`, then select "
+                "it with `-a <name>` or `Workspace(account=...)`."
+            )
+        if isinstance(account, OAuthBrowserAccount):
+            return (
+                f"Mixpanel rejected the OAuth login of account '{account.name}' "
+                f"for project {self._session.project.id}. Run "
+                f"`mp account login {account.name}` to sign in again, and check "
+                "that this login can access the project."
+            )
+        return (
+            f"Mixpanel rejected the OAuth token of account '{account.name}' "
+            f"for project {self._session.project.id}. Supply a current token "
+            "that can access the project."
+        )
+
     def _build_url(self, api_type: str, path: str) -> str:
         """Build full URL for the given API type and path.
 
@@ -1266,7 +1305,7 @@ class MixpanelAPIClient:
 
         if response.status_code == 401:
             raise AuthenticationError(
-                "Invalid credentials. Check username, secret, and project_id.",
+                self._unauthorized_message(),
                 status_code=response.status_code,
                 response_body=response_body,
                 request_method=request_method,
@@ -2872,7 +2911,7 @@ class MixpanelAPIClient:
 
                     if response.status_code == 401:
                         raise AuthenticationError(
-                            "Invalid credentials. Check username, secret, and project_id.",
+                            self._unauthorized_message(export=True),
                             status_code=response.status_code,
                             request_method="GET",
                             request_url=url,
@@ -5898,7 +5937,7 @@ class MixpanelAPIClient:
 
         if status == 401:
             raise AuthenticationError(
-                "Invalid credentials. Check username, secret, and project_id.",
+                self._unauthorized_message(),
                 status_code=status,
                 request_method="GET",
                 request_url=url,

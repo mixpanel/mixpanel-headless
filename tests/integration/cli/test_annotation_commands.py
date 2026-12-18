@@ -143,10 +143,58 @@ class TestAnnotationsCreate:
             )
         assert result.exit_code == 0
         params = mock_workspace.create_annotation.call_args[0][0]
-        assert params.date == "2026-03-31"
+        assert params.date == "2026-03-31 00:00:00"
         assert params.description == "Full annotation"
         assert params.tags == [1, 2]
         assert params.user_id == 10
+
+    def test_create_iso_datetime_sent_in_api_format(
+        self, cli_runner: CliRunner, mock_workspace: MagicMock
+    ) -> None:
+        """An ISO ``T`` datetime reaches the API as ``%Y-%m-%d %H:%M:%S``."""
+        with patch(
+            "mixpanel_headless.cli.commands.annotations.get_workspace",
+            return_value=mock_workspace,
+        ):
+            result = cli_runner.invoke(
+                app,
+                [
+                    "annotations",
+                    "create",
+                    "--date",
+                    "2026-03-31T09:30:00",
+                    "--description",
+                    "Deploy",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        params = mock_workspace.create_annotation.call_args[0][0]
+        assert params.date == "2026-03-31 09:30:00"
+
+    def test_create_bad_date_is_an_argument_error(
+        self, cli_runner: CliRunner, mock_workspace: MagicMock
+    ) -> None:
+        """A bad ``--date`` exits 3 with the accepted formats, before any API call."""
+        with patch(
+            "mixpanel_headless.cli.commands.annotations.get_workspace",
+            return_value=mock_workspace,
+        ):
+            result = cli_runner.invoke(
+                app,
+                ["annotations", "create", "--date", "03/31/2026", "--description", "x"],
+            )
+        assert result.exit_code == 3
+        output = " ".join(result.output.split())  # undo Rich line wrapping
+        assert "YYYY-MM-DD HH:MM:SS" in output
+        assert "API response parsing error" not in output
+        mock_workspace.create_annotation.assert_not_called()
+
+    def test_create_help_names_the_date_formats(self, cli_runner: CliRunner) -> None:
+        """``create --help`` documents the accepted ``--date`` formats."""
+        result = cli_runner.invoke(app, ["annotations", "create", "--help"])
+        assert result.exit_code == 0
+        assert "YYYY-MM-DD" in result.output
+        assert "ISO format" not in result.output
 
 
 class TestAnnotationsGet:
