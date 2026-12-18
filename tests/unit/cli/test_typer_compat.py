@@ -10,6 +10,7 @@ declared with ``Literal`` types instead, which Typer supports from 0.19.
 from __future__ import annotations
 
 import ast
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -69,12 +70,22 @@ class TestChoiceOptionsStillValidate:
         assert result.exit_code == 2
         assert "'bad' is not one of" in result.output
 
-    def test_format_option_lists_choices_in_help(self, cli_runner: CliRunner) -> None:
-        """``--help`` for a data command lists every ``--format`` choice."""
+    def test_format_option_lists_choices_in_help(
+        self,
+        cli_runner: CliRunner,
+        option_choices: Callable[[str, str], list[str]],
+    ) -> None:
+        """``--help`` for a data command lists exactly the ``--format`` choices."""
         result = cli_runner.invoke(app, ["inspect", "events", "--help"])
 
         assert result.exit_code == 0
-        assert "json|jsonl|table|csv|plain" in result.output
+        assert option_choices(result.output, "--format") == [
+            "json",
+            "jsonl",
+            "table",
+            "csv",
+            "plain",
+        ]
 
     @pytest.mark.parametrize("fmt", ["json", "jsonl", "table", "csv", "plain"])
     def test_format_option_accepts_each_choice(
@@ -117,12 +128,16 @@ class TestChoiceOptionsStillValidate:
         assert result.exit_code == 2
         assert "'team' is not one of" in result.output
 
-    def test_level_option_lists_choices_in_help(self, cli_runner: CliRunner) -> None:
-        """``business-context get --help`` lists both ``--level`` choices."""
+    def test_level_option_lists_choices_in_help(
+        self,
+        cli_runner: CliRunner,
+        option_choices: Callable[[str, str], list[str]],
+    ) -> None:
+        """``business-context get --help`` lists exactly the ``--level`` choices."""
         result = cli_runner.invoke(app, ["business-context", "get", "--help"])
 
         assert result.exit_code == 0
-        assert "organization|project" in result.output
+        assert option_choices(result.output, "--level") == ["organization", "project"]
 
     def test_help_format_rejects_unknown_value(self, cli_runner: CliRunner) -> None:
         """``mp help -f`` rejects a value outside the help formats."""

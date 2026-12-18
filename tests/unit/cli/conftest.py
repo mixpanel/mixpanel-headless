@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
 from unittest.mock import MagicMock
 
 import pytest
@@ -17,6 +19,34 @@ from mixpanel_headless.types import (
 def cli_runner() -> CliRunner:
     """Create a CLI runner for testing commands."""
     return CliRunner()
+
+
+def _option_choices(help_text: str, flag: str) -> list[str]:
+    """Read the choice list that ``--help`` prints after an option's flag.
+
+    Typer before 0.29 renders choices as ``[a|b]`` and 0.29 renders them as
+    ``<a|b>``; both are accepted.
+
+    Args:
+        help_text: Output of a ``--help`` invocation.
+        flag: The option's long flag, e.g. ``--format``.
+
+    Returns:
+        The choices in the order ``--help`` lists them.
+
+    Raises:
+        AssertionError: If ``--help`` shows no choice list after ``flag``.
+    """
+    match = re.search(rf"{re.escape(flag)}\s+[\[<]([^\]>]+)[\]>]", help_text)
+    if match is None:
+        raise AssertionError(f"no choice list after {flag} in:\n{help_text}")
+    return match.group(1).split("|")
+
+
+@pytest.fixture
+def option_choices() -> Callable[[str, str], list[str]]:
+    """Provide a parser for the choice list ``--help`` shows after a flag."""
+    return _option_choices
 
 
 @pytest.fixture

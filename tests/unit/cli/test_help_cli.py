@@ -14,6 +14,7 @@ from __future__ import annotations
 import io
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -451,11 +452,15 @@ class TestFlags:
         assert result.exit_code == 2
         assert "table" in result.stderr
 
-    def test_format_choices_come_from_help_formats(self, runner: CliRunner) -> None:
+    def test_format_choices_come_from_help_formats(
+        self,
+        runner: CliRunner,
+        option_choices: Callable[[str, str], list[str]],
+    ) -> None:
         """The ``--format`` choices are exactly the library's ``HELP_FORMATS``."""
         result = runner.invoke(app, ["help", "--help"])
         assert result.exit_code == 0, result.output
-        assert "|".join(HELP_FORMATS) in result.output
+        assert option_choices(result.output, "--format") == list(HELP_FORMATS)
 
     def test_command_help(self, runner: CliRunner) -> None:
         """``mp help --help`` documents the flags."""
