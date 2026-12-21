@@ -11896,6 +11896,10 @@ class FunnelQueryResult(ResultWithDataFrame):
             (for debugging or persistence via ``create_bookmark``).
         meta: Response metadata (e.g. ``sampling_factor``,
             ``is_cached``).
+        segments: Per-segment step data for a ``group_by`` query. Maps
+            each breakdown value (nested values joined with ``" / "``,
+            e.g. ``"iOS / PayPal"``) to step dicts shaped like
+            ``steps_data``. Empty when the query has no breakdown.
 
     Example:
         ```python
@@ -11907,6 +11911,11 @@ class FunnelQueryResult(ResultWithDataFrame):
         # DataFrame view
         print(result.df)
         #   step  event   count  step_conv_ratio  overall_conv_ratio  ...
+
+        # Broken down: one row per segment and step
+        by_os = ws.query_funnel(["Signup", "Purchase"], group_by="$os")
+        last = by_os.df[by_os.df["step"] == 2]
+        print(last.set_index("segment")["overall_conv_ratio"])
 
         # Save as a report
         ws.create_bookmark(CreateBookmarkParams(
@@ -11941,6 +11950,11 @@ class FunnelQueryResult(ResultWithDataFrame):
     """Response metadata. Conforms to :class:`QueryMeta`
     (sampling_factor, is_cached, computation_time, query_id)."""
 
+    segments: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    """Per-segment step data for a ``group_by`` query, keyed by breakdown
+    value (nested values joined with ``" / "``). Each list is shaped like
+    ``steps_data``. Empty when the query has no breakdown."""
+
     @property
     def overall_conversion_rate(self) -> float:
         """End-to-end conversion rate from first to last step.
@@ -11962,8 +11976,15 @@ class FunnelQueryResult(ResultWithDataFrame):
         Columns: ``step``, ``event``, ``count``, ``step_conv_ratio``,
         ``overall_conv_ratio``, ``avg_time``, ``avg_time_from_start``.
 
+        For a ``group_by`` query (``segments`` non-empty) a leading
+        ``segment`` column is added and there is one row per segment and
+        step, sorted by segment. The overall funnel is then in
+        ``steps_data`` and ``overall_conversion_rate``, not in the frame,
+        as with :class:`RetentionQueryResult`.
+
         Returns:
-            Normalized DataFrame with one row per step.
+            Normalized DataFrame with one row per step, or per segment and
+            step for a breakdown.
         """
         if self._df_cache is not None:
             return self._df_cache
@@ -11978,9 +11999,16 @@ class FunnelQueryResult(ResultWithDataFrame):
             "avg_time_from_start",
         ]
 
-        rows: list[dict[str, Any]] = []
-        for i, step in enumerate(self.steps_data, start=1):
-            rows.append(
+        def _step_rows(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            """Convert step dicts to DataFrame rows, numbering steps from 1.
+
+            Args:
+                steps: Step dicts shaped like ``steps_data``.
+
+            Returns:
+                One row dict per step.
+            """
+            return [
                 {
                     "step": i,
                     "event": step.get("event", f"Step {i}"),
@@ -11990,7 +12018,19 @@ class FunnelQueryResult(ResultWithDataFrame):
                     "avg_time": step.get("avg_time", 0.0),
                     "avg_time_from_start": step.get("avg_time_from_start", 0.0),
                 }
-            )
+                for i, step in enumerate(steps, start=1)
+            ]
+
+        rows: list[dict[str, Any]] = []
+        if self.segments:
+            cols = ["segment", *cols]
+            for segment in sorted(self.segments):
+                rows.extend(
+                    {"segment": segment, **row}
+                    for row in _step_rows(self.segments[segment])
+                )
+        else:
+            rows = _step_rows(self.steps_data)
 
         result_df = (
             pd.DataFrame(rows, columns=cols) if rows else pd.DataFrame(columns=cols)
@@ -12003,9 +12043,10 @@ class FunnelQueryResult(ResultWithDataFrame):
         """Serialize for JSON output.
 
         Returns:
-            Dictionary with all FunnelQueryResult fields.
+            Dictionary with all FunnelQueryResult fields. ``segments`` is
+            included only for a ``group_by`` query.
         """
-        return {
+        data: dict[str, Any] = {
             "computed_at": self.computed_at,
             "from_date": self.from_date,
             "to_date": self.to_date,
@@ -12014,6 +12055,9 @@ class FunnelQueryResult(ResultWithDataFrame):
             "params": self.params,
             "meta": self.meta,
         }
+        if self.segments:
+            data["segments"] = self.segments
+        return data
 
 
 # =============================================================================

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from typing import Any
 
 import pandas as pd
 import pytest
@@ -719,6 +720,104 @@ class TestFunnelQueryResult:
 # =============================================================================
 # E2 coding pass — coded guard tests (class + .code assertions only, R5.4)
 # =============================================================================
+
+
+class TestFunnelQueryResultSegments:
+    """``df`` and ``to_dict`` for a funnel broken down with group_by."""
+
+    @staticmethod
+    def _step(event: str, count: int, rate: float) -> dict[str, Any]:
+        """Build one step dict in ``FunnelStepData`` shape.
+
+        Args:
+            event: Step event name.
+            count: Users reaching the step.
+            rate: Conversion rate to this step (step and overall).
+
+        Returns:
+            A step dict.
+        """
+        return {
+            "event": event,
+            "count": count,
+            "step_conv_ratio": rate,
+            "overall_conv_ratio": rate,
+            "avg_time": 0.0,
+            "avg_time_from_start": 0.0,
+        }
+
+    def _result(self) -> FunnelQueryResult:
+        """Build a two-step funnel broken down into ``iOS`` and ``Android``."""
+        return FunnelQueryResult(
+            computed_at="2025-04-05T12:00:00Z",
+            from_date="2025-01-01",
+            to_date="2025-03-31",
+            steps_data=[
+                self._step("Viewed", 1000, 1.0),
+                self._step("Bought", 100, 0.1),
+            ],
+            segments={
+                "iOS": [
+                    self._step("Viewed", 400, 1.0),
+                    self._step("Bought", 50, 0.125),
+                ],
+                "Android": [
+                    self._step("Viewed", 600, 1.0),
+                    self._step("Bought", 50, 50 / 600),
+                ],
+            },
+        )
+
+    def test_segments_default_empty(self) -> None:
+        """``segments`` defaults to an empty dict."""
+        result = FunnelQueryResult(
+            computed_at="2025-04-05T12:00:00Z",
+            from_date="2025-01-01",
+            to_date="2025-03-31",
+        )
+
+        assert result.segments == {}
+
+    def test_df_has_one_row_per_segment_and_step(self) -> None:
+        """A segmented df leads with ``segment`` and holds every segment's steps."""
+        df = self._result().df
+
+        assert list(df.columns) == [
+            "segment",
+            "step",
+            "event",
+            "count",
+            "step_conv_ratio",
+            "overall_conv_ratio",
+            "avg_time",
+            "avg_time_from_start",
+        ]
+        assert list(zip(df["segment"], df["step"], df["count"], strict=True)) == [
+            ("Android", 1, 600),
+            ("Android", 2, 50),
+            ("iOS", 1, 400),
+            ("iOS", 2, 50),
+        ]
+
+    def test_df_pivots_to_conversion_by_segment(self) -> None:
+        """The segmented df answers "conversion by segment" in one pivot."""
+        df = self._result().df
+
+        last = df[df["step"] == df["step"].max()].set_index("segment")
+        assert last["overall_conv_ratio"].to_dict() == pytest.approx(
+            {"Android": 50 / 600, "iOS": 0.125}
+        )
+
+    def test_to_dict_includes_segments_only_when_present(self) -> None:
+        """``to_dict`` adds ``segments`` for a breakdown and omits it otherwise."""
+        plain = FunnelQueryResult(
+            computed_at="2025-04-05T12:00:00Z",
+            from_date="2025-01-01",
+            to_date="2025-03-31",
+        )
+
+        assert "segments" not in plain.to_dict()
+        assert set(self._result().to_dict()["segments"]) == {"iOS", "Android"}
 
 
 class TestCodedExclusionCodes:

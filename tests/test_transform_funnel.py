@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from mixpanel_headless._internal.services.live_query import (
+    _extract_funnel_segments_from_series,
     _extract_funnel_steps_from_series,
     _transform_funnel_result,
 )
@@ -47,6 +48,62 @@ _MOCK_RESPONSE: dict[str, Any] = {
 }
 
 _BOOKMARK_PARAMS: dict[str, Any] = {"sections": {}, "displayOptions": {}}
+
+
+def _metrics(viewed: int, purchased: int) -> dict[str, Any]:
+    """Build one segment's metrics in the insights funnel response shape.
+
+    Mirrors a live ``query_funnel(..., group_by=...)`` response: each metric
+    maps the numbered step name to ``{"all": value}``.
+
+    Args:
+        viewed: Count at step 1.
+        purchased: Count at step 2.
+
+    Returns:
+        A metrics dict for a two-step funnel.
+    """
+    rate = purchased / viewed
+    return {
+        "count": {"1. Viewed": {"all": viewed}, "2. Purchased": {"all": purchased}},
+        "step_conv_ratio": {"1. Viewed": {"all": 1.0}, "2. Purchased": {"all": rate}},
+        "overall_conv_ratio": {
+            "1. Viewed": {"all": 1.0},
+            "2. Purchased": {"all": rate},
+        },
+        "avg_time": {"1. Viewed": {"all": None}, "2. Purchased": {"all": 600}},
+        "avg_time_from_start": {
+            "1. Viewed": {"all": None},
+            "2. Purchased": {"all": 600},
+        },
+    }
+
+
+# One breakdown property (group_by="$os"), as the insights API returns it.
+_ONE_LEVEL_SERIES: dict[str, Any] = {
+    "Viewed through Purchased": {
+        "$overall": _metrics(1000, 100),
+        "Android": _metrics(600, 50),
+        "iOS": _metrics(400, 50),
+    }
+}
+
+# Two breakdown properties (group_by=["$os", "Payment Method"]): each first-
+# level segment holds its own "$overall" subtotal and second-level segments.
+_TWO_LEVEL_SERIES: dict[str, Any] = {
+    "Viewed through Purchased": {
+        "$overall": _metrics(1000, 100),
+        "Android": {
+            "$overall": _metrics(600, 50),
+            "PayPal": _metrics(200, 20),
+            "Credit card": _metrics(400, 30),
+        },
+        "iOS": {
+            "$overall": _metrics(400, 50),
+            "PayPal": _metrics(100, 10),
+        },
+    }
+}
 
 
 # =============================================================================
@@ -335,6 +392,53 @@ class TestExtractFunnelStepsFromSeries:
 # =============================================================================
 
 
+class TestExtractFunnelSegmentsFromSeries:
+    """Per-segment step lists from a group_by funnel response."""
+
+    def test_one_level_breakdown(self) -> None:
+        """Each breakdown value becomes a segment; ``$overall`` is not one."""
+        segments = _extract_funnel_segments_from_series(_ONE_LEVEL_SERIES)
+
+        assert set(segments) == {"Android", "iOS"}
+        android = segments["Android"]
+        assert [s["event"] for s in android] == ["Viewed", "Purchased"]
+        assert [s["count"] for s in android] == [600, 50]
+        assert android[1]["overall_conv_ratio"] == pytest.approx(50 / 600)
+
+    def test_two_level_breakdown_keys_join_the_path(self) -> None:
+        """Nested segments are keyed ``"<level 1> / <level 2>"``, leaves only."""
+        segments = _extract_funnel_segments_from_series(_TWO_LEVEL_SERIES)
+
+        assert set(segments) == {
+            "Android / PayPal",
+            "Android / Credit card",
+            "iOS / PayPal",
+        }
+        assert [s["count"] for s in segments["Android / Credit card"]] == [400, 30]
+
+    def test_unsegmented_response_has_no_segments(self) -> None:
+        """A funnel without group_by yields no segments."""
+        series = {"Viewed through Purchased": _metrics(1000, 100)}
+
+        assert _extract_funnel_segments_from_series(series) == {}
+
+    def test_trends_response_has_no_segments(self) -> None:
+        """A trends-mode response (dates, not metrics) yields no segments."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": {"2023-05-01T00:00:00-07:00": 0.1},
+                "Android": {"2023-05-01T00:00:00-07:00": 0.08},
+            }
+        }
+
+        assert _extract_funnel_segments_from_series(series) == {}
+
+    @pytest.mark.parametrize("series", [None, [], "x", 3, {}, {"steps": []}])
+    def test_other_shapes_have_no_segments(self, series: Any) -> None:
+        """Lists, scalars and legacy shapes yield no segments."""
+        assert _extract_funnel_segments_from_series(series) == {}
+
+
 class TestTransformFunnelResult:
     """Tests for _transform_funnel_result."""
 
@@ -522,3 +626,23 @@ class TestTransformFunnelResult:
         result = _transform_funnel_result(raw, _BOOKMARK_PARAMS)
 
         assert result.series is segmented_series
+
+
+class TestTransformFunnelResultSegments:
+    """``_transform_funnel_result`` keeps the breakdown of a group_by funnel."""
+
+    def test_segments_populated_and_overall_kept(self) -> None:
+        """Segments carry the breakdown; ``steps_data`` stays the overall funnel."""
+        raw = {**_MOCK_RESPONSE, "series": _ONE_LEVEL_SERIES}
+
+        result = _transform_funnel_result(raw, _BOOKMARK_PARAMS)
+
+        assert set(result.segments) == {"Android", "iOS"}
+        assert [s["count"] for s in result.steps_data] == [1000, 100]
+        assert result.overall_conversion_rate == pytest.approx(0.1)
+
+    def test_unsegmented_result_has_empty_segments(self) -> None:
+        """Without group_by, ``segments`` is empty."""
+        result = _transform_funnel_result(_MOCK_RESPONSE, _BOOKMARK_PARAMS)
+
+        assert result.segments == {}

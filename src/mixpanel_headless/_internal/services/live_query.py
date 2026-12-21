@@ -451,6 +451,24 @@ def _extract_funnel_steps_from_series(
             )
         return []
 
+    return _steps_from_metrics(funnel_data)
+
+
+def _steps_from_metrics(funnel_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Pivot one funnel's metrics dict into a list of step dicts.
+
+    ``funnel_data`` maps each metric (``count``, ``step_conv_ratio``, ...)
+    to ``{"<n>. <event>": {"all": value}}``, as in one segment of an
+    insights funnel response.
+
+    Args:
+        funnel_data: Metrics dict for the overall funnel or one segment.
+
+    Returns:
+        Step dicts ordered by step number, with keys ``event``, ``count``,
+        ``step_conv_ratio``, ``overall_conv_ratio``, ``avg_time``,
+        ``avg_time_from_start``.
+    """
     # Extract step names from the "count" metric (always present)
     count_data = funnel_data.get("count", {})
     if not isinstance(count_data, dict):
@@ -510,6 +528,78 @@ def _extract_funnel_steps_from_series(
     return result
 
 
+_SEGMENT_PATH_SEP = " / "
+"""Joins nested breakdown values into one segment key, e.g. ``"iOS / PayPal"``."""
+
+
+def _extract_funnel_segments_from_series(
+    series: Any,
+) -> dict[str, list[dict[str, Any]]]:
+    """Extract per-segment step lists from a ``group_by`` funnel response.
+
+    With one breakdown property the insights API returns
+    ``{funnel: {"$overall": metrics, "<value>": metrics, ...}}``. Each extra
+    property nests one level deeper, and every nested level carries its own
+    ``"$overall"`` subtotal::
+
+        {funnel: {"$overall": metrics,
+                  "iOS": {"$overall": metrics, "PayPal": metrics, ...}}}
+
+    Only the leaves become segments, keyed by their path joined with
+    ``" / "``; the overall funnel and the subtotals stay in ``series`` (the
+    overall funnel is also ``steps_data``). Responses without a breakdown,
+    and trends-mode responses, whose segments hold dates rather than
+    metrics, yield no segments.
+
+    Args:
+        series: Raw series data from an insights funnel response.
+
+    Returns:
+        Mapping of segment key to its step dicts, in response order. Empty
+        when the response is not a metrics breakdown.
+    """
+    if not isinstance(series, dict):
+        return {}
+    funnel = next((v for v in series.values() if isinstance(v, dict)), None)
+    if funnel is None or not _is_funnel_metrics(funnel.get("$overall")):
+        return {}
+
+    segments: dict[str, list[dict[str, Any]]] = {}
+
+    def _walk(node: dict[str, Any], path: tuple[str, ...]) -> None:
+        """Collect leaf segments under ``node``.
+
+        Args:
+            node: A breakdown level: segment values mapped to metrics, or to
+                a deeper level that has its own ``"$overall"`` subtotal.
+            path: Breakdown values leading to ``node``.
+        """
+        for key, value in node.items():
+            if key == "$overall" or not isinstance(value, dict):
+                continue
+            if _is_funnel_metrics(value):
+                segments[_SEGMENT_PATH_SEP.join((*path, key))] = _steps_from_metrics(
+                    value
+                )
+            elif _is_funnel_metrics(value.get("$overall")):
+                _walk(value, (*path, key))
+
+    _walk(funnel, ())
+    return segments
+
+
+def _is_funnel_metrics(value: Any) -> bool:
+    """Tell whether ``value`` is one funnel's metrics dict.
+
+    Args:
+        value: Any node from a funnel response.
+
+    Returns:
+        ``True`` for a dict whose ``count`` maps step names to values.
+    """
+    return isinstance(value, dict) and isinstance(value.get("count"), dict)
+
+
 def _transform_funnel_result(
     raw: dict[str, Any],
     bookmark_params: dict[str, Any],
@@ -559,6 +649,7 @@ def _transform_funnel_result(
         from_date=date_range.get("from_date", ""),
         to_date=date_range.get("to_date", ""),
         steps_data=steps_data,
+        segments=_extract_funnel_segments_from_series(series),
         series=series,
         params=bookmark_params,
         meta=raw.get("meta", {}),

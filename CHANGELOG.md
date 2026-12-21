@@ -18,6 +18,13 @@ may include API changes.
   choices in `--help` as `<json|table|…>` instead of `[json|table|…]`.
   The minimum Typer version rises from 0.12 to 0.19, the first release
   that supports `Literal` options.
+- `query_funnel(group_by=...)` keeps the breakdown in `.df`. Before,
+  `.df` held only the overall funnel, and the per-segment numbers were
+  reachable only through the raw `.series`. The new `FunnelQueryResult.segments`
+  maps each segment to its steps (nested breakdowns join values with
+  `" / "`), and `.df` gains a leading `segment` column with one row per
+  segment and step. `to_dict()` includes `segments` only when the query
+  had a breakdown. Funnels without a breakdown are unchanged.
 
 ## 0.6.0 — 2026-12-15
 
