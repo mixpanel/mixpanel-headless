@@ -497,10 +497,12 @@ Custom properties can be formula-based or behavior-based:
         mp.CreateCustomPropertyParams(
             name="Full Name",
             resource_type="events",
-            display_formula='concat(properties["first"], " ", properties["last"])',
+            # Formula variables (_A, _B) are the keys of composed_properties;
+            # each one's value is the property it reads.
+            display_formula='_A + " " + _B',
             composed_properties={
-                "first": mp.ComposedPropertyValue(resource_type="event"),
-                "last": mp.ComposedPropertyValue(resource_type="event"),
+                "_A": mp.ComposedPropertyValue(resource_type="event", value="first"),
+                "_B": mp.ComposedPropertyValue(resource_type="event", value="last"),
             },
         )
     )
@@ -513,18 +515,19 @@ Custom properties can be formula-based or behavior-based:
     mp custom-properties create \
         --name "Full Name" \
         --resource-type events \
-        --display-formula 'concat(properties["first"], " ", properties["last"])' \
-        --composed-properties '{"first": {"resource_type": "event"}, "last": {"resource_type": "event"}}'
+        --display-formula '_A + " " + _B' \
+        --composed-properties '{"_A": {"resource_type": "event", "value": "first"}, "_B": {"resource_type": "event", "value": "last"}}'
     ```
 
 !!! info "Formula vs Behavior"
-    `display_formula` and `behavior` are mutually exclusive. If using `display_formula`, you must also provide `composed_properties` that map the referenced properties.
+    `display_formula` and `behavior` are mutually exclusive. A formula refers to variables such as `_A`, never to `properties["name"]`; each variable is a key of `composed_properties`, whose `value` names the property it reads.
 
 ### Update a Custom Property
 
 === "Python"
 
     ```python
+    # Only the name changes; the formula, description and visibility stay.
     prop = ws.update_custom_property(
         "abc123",
         mp.UpdateCustomPropertyParams(name="Renamed Property"),
@@ -562,9 +565,9 @@ Check whether a custom property definition is valid before creating it:
         mp.CreateCustomPropertyParams(
             name="Revenue Per User",
             resource_type="events",
-            display_formula='number(properties["amount"])',
+            display_formula="number(_A)",
             composed_properties={
-                "amount": mp.ComposedPropertyValue(resource_type="event"),
+                "_A": mp.ComposedPropertyValue(resource_type="event", value="amount"),
             },
         )
     )
@@ -577,8 +580,8 @@ Check whether a custom property definition is valid before creating it:
     mp custom-properties validate \
         --name "Revenue Per User" \
         --resource-type events \
-        --display-formula 'number(properties["amount"])' \
-        --composed-properties '{"amount": {"resource_type": "event"}}'
+        --display-formula 'number(_A)' \
+        --composed-properties '{"_A": {"resource_type": "event", "value": "amount"}}'
     ```
 
 ---

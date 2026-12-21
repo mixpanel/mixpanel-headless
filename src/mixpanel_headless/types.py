@@ -5517,8 +5517,10 @@ class CreateCustomPropertyParams(BaseModel):
         params = CreateCustomPropertyParams(
             name="Revenue Per User",
             resource_type="events",
-            display_formula='number(properties["amount"])',
-            composed_properties={"amount": ComposedPropertyValue(resource_type="event")},
+            display_formula="number(_A)",
+            composed_properties={
+                "_A": ComposedPropertyValue(resource_type="event", value="amount")
+            },
         )
         ```
     """
@@ -5591,9 +5593,12 @@ class CreateCustomPropertyParams(BaseModel):
 
 
 class UpdateCustomPropertyParams(BaseModel):
-    """Parameters for updating a custom property (PUT — full replacement).
+    """Parameters for updating a custom property: only the fields you set change.
 
-    Note: ``resource_type`` and ``data_group_id`` are immutable.
+    ``Workspace.update_custom_property`` reads the property, applies these
+    fields, and sends the whole property back, so fields left out keep their
+    current values. Pass ``description=None`` to clear the description.
+    ``resource_type`` and ``data_group_id`` are immutable.
 
     Attributes:
         name: Property name.

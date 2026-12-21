@@ -18,6 +18,19 @@ may include API changes.
   choices in `--help` as `<json|table|…>` instead of `[json|table|…]`.
   The minimum Typer version rises from 0.12 to 0.19, the first release
   that supports `Literal` options.
+- `update_custom_property()` works. The custom properties endpoint has no
+  partial update, and its `PUT` needs the whole property, but the library
+  sent only the fields you set. Every update failed with `Missing required
+  parameter: resourceType`, a field `UpdateCustomPropertyParams` cannot
+  set. It now reads the property, applies the fields you set, and sends
+  the whole property back; fields you leave out keep their values, and
+  `description=None` clears the description. `mp custom-properties update`
+  gets the same fix.
+- The custom property formula examples in the data governance guide and
+  in the `create_custom_property`, `validate_custom_property` and
+  `CreateCustomPropertyParams` docstrings used `properties["amount"]` and
+  `concat(...)`, which the server rejects. They now use formula variables
+  (`_A`) mapped through `composed_properties`.
 
 ## 0.6.0 — 2026-12-15
 
