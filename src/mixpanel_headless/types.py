@@ -11898,7 +11898,8 @@ class FunnelQueryResult(ResultWithDataFrame):
             ``is_cached``).
         segments: Per-segment step data for a ``group_by`` query. Maps
             each breakdown value (nested values joined with ``" / "``,
-            e.g. ``"iOS / PayPal"``) to step dicts shaped like
+            e.g. ``"iOS / PayPal"``, with ``\\`` and ``/`` inside a nested
+            value escaped as ``\\\\`` and ``\\/``) to step dicts shaped like
             ``steps_data``. Empty when the query has no breakdown.
 
     Example:
@@ -11952,7 +11953,8 @@ class FunnelQueryResult(ResultWithDataFrame):
 
     segments: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     """Per-segment step data for a ``group_by`` query, keyed by breakdown
-    value (nested values joined with ``" / "``). Each list is shaped like
+    value (nested values escaped and joined with ``" / "``). Each list is
+    shaped like
     ``steps_data``. Empty when the query has no breakdown."""
 
     @property

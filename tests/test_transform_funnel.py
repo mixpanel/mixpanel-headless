@@ -416,6 +416,87 @@ class TestExtractFunnelSegmentsFromSeries:
         }
         assert [s["count"] for s in segments["Android / Credit card"]] == [400, 30]
 
+    def test_nested_value_named_count_is_still_walked(self) -> None:
+        """A second-level value ``"count"`` doesn't make its parent a leaf."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                "iOS": {
+                    "$overall": _metrics(400, 50),
+                    "count": _metrics(100, 10),
+                    "other": _metrics(300, 40),
+                },
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert set(segments) == {"iOS / count", "iOS / other"}
+        assert [s["count"] for s in segments["iOS / count"]] == [100, 10]
+        assert [s["count"] for s in segments["iOS / other"]] == [300, 40]
+
+    def test_one_level_value_named_count_is_a_segment(self) -> None:
+        """A first-level value ``"count"`` is an ordinary segment."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                "count": _metrics(600, 50),
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert [s["count"] for s in segments["count"]] == [600, 50]
+
+    def test_nested_values_containing_the_separator_do_not_collide(self) -> None:
+        """``("North / West", "Paid")`` and ``("North", "West / Paid")`` stay apart."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                "North / West": {
+                    "$overall": _metrics(500, 50),
+                    "Paid": _metrics(500, 50),
+                },
+                "North": {
+                    "$overall": _metrics(500, 50),
+                    "West / Paid": _metrics(250, 25),
+                },
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert len(segments) == 2
+        assert [s["count"] for s in segments["North \\/ West / Paid"]] == [500, 50]
+        assert [s["count"] for s in segments["North / West \\/ Paid"]] == [250, 25]
+
+    def test_nested_values_escape_backslashes(self) -> None:
+        """A literal backslash is escaped, so ``"a\\/"`` can't fake an escape."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                "a\\": {"$overall": _metrics(500, 50), "/ b": _metrics(500, 50)},
+                "a": {"$overall": _metrics(500, 50), "\\/ b": _metrics(250, 25)},
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert set(segments) == {"a\\\\ / \\/ b", "a / \\\\\\/ b"}
+
+    def test_one_level_values_are_not_escaped(self) -> None:
+        """With one breakdown, keys are the raw values, slashes included."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                "https://example.com/a": _metrics(600, 50),
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert set(segments) == {"https://example.com/a"}
+
     def test_unsegmented_response_has_no_segments(self) -> None:
         """A funnel without group_by yields no segments."""
         series = {"Viewed through Purchased": _metrics(1000, 100)}

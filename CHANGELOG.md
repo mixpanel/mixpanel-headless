@@ -22,7 +22,8 @@ may include API changes.
   `.df` held only the overall funnel, and the per-segment numbers were
   reachable only through the raw `.series`. The new `FunnelQueryResult.segments`
   maps each segment to its steps (nested breakdowns join values with
-  `" / "`), and `.df` gains a leading `segment` column with one row per
+  `" / "`, escaping `/` and `\` inside each value so names never
+  collide), and `.df` gains a leading `segment` column with one row per
   segment and step. `to_dict()` includes `segments` only when the query
   had a breakdown. Funnels without a breakdown are unchanged.
 

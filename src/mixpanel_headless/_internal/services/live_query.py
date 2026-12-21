@@ -545,11 +545,16 @@ def _extract_funnel_segments_from_series(
         {funnel: {"$overall": metrics,
                   "iOS": {"$overall": metrics, "PayPal": metrics, ...}}}
 
-    Only the leaves become segments, keyed by their path joined with
-    ``" / "``; the overall funnel and the subtotals stay in ``series`` (the
-    overall funnel is also ``steps_data``). Responses without a breakdown,
-    and trends-mode responses, whose segments hold dates rather than
-    metrics, yield no segments.
+    Only the leaves become segments; the overall funnel and the subtotals
+    stay in ``series`` (the overall funnel is also ``steps_data``). With one
+    breakdown property a segment's key is its raw value. With more, the key
+    joins the path with ``" / "`` after escaping each value (``\\`` becomes
+    ``\\\\`` and ``/`` becomes ``\\/``), so two different paths never share
+    a key. A node is a deeper level when it has a ``"$overall"`` subtotal,
+    which a metrics dict never has, so a breakdown value named ``"count"``
+    is still walked. Responses without a breakdown, and trends-mode
+    responses, whose segments hold dates rather than metrics, yield no
+    segments.
 
     Args:
         series: Raw series data from an insights funnel response.
@@ -564,7 +569,7 @@ def _extract_funnel_segments_from_series(
     if funnel is None or not _is_funnel_metrics(funnel.get("$overall")):
         return {}
 
-    segments: dict[str, list[dict[str, Any]]] = {}
+    leaves: list[tuple[tuple[str, ...], dict[str, Any]]] = []
 
     def _walk(node: dict[str, Any], path: tuple[str, ...]) -> None:
         """Collect leaf segments under ``node``.
@@ -577,15 +582,41 @@ def _extract_funnel_segments_from_series(
         for key, value in node.items():
             if key == "$overall" or not isinstance(value, dict):
                 continue
-            if _is_funnel_metrics(value):
-                segments[_SEGMENT_PATH_SEP.join((*path, key))] = _steps_from_metrics(
-                    value
-                )
-            elif _is_funnel_metrics(value.get("$overall")):
+            if _is_funnel_metrics(value.get("$overall")):
                 _walk(value, (*path, key))
+            elif _is_funnel_metrics(value):
+                leaves.append(((*path, key), value))
 
     _walk(funnel, ())
-    return segments
+    nested = any(len(path) > 1 for path, _ in leaves)
+    return {
+        _segment_key(path, escape=nested): _steps_from_metrics(metrics)
+        for path, metrics in leaves
+    }
+
+
+def _segment_key(path: tuple[str, ...], *, escape: bool) -> str:
+    """Build the segment key for one breakdown path.
+
+    Args:
+        path: Breakdown values from the outermost property inward.
+        escape: Escape ``\\`` and ``/`` in each value before joining, so
+            that joined keys are unambiguous.
+
+    Returns:
+        The values joined with ``" / "``.
+
+    Example:
+        ```python
+        _segment_key(("iOS", "PayPal"), escape=True)
+        # "iOS / PayPal"
+        _segment_key(("North / West", "Paid"), escape=True)
+        # "North \\/ West / Paid"
+        ```
+    """
+    if escape:
+        path = tuple(v.replace("\\", "\\\\").replace("/", "\\/") for v in path)
+    return _SEGMENT_PATH_SEP.join(path)
 
 
 def _is_funnel_metrics(value: Any) -> bool:
