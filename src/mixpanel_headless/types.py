@@ -3904,13 +3904,15 @@ def _normalize_annotation_date(value: str) -> str:
     match = _ANNOTATION_DATE_RE.fullmatch(text)
     if match is None:
         raise ValueError(f"unsupported date {value!r}: {_ANNOTATION_DATE_HELP}")
+    # The regex already fixes every field's width, so the stamp is the API
+    # string as soon as it names a real moment. strptime only validates it:
+    # formatting with strftime would not zero-pad a year below 1000 on Linux.
     stamp = f"{match['day']} {match['hm'] or '00:00'}:{match['s'] or '00'}"
     try:
-        return datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S").strftime(
-            "%Y-%m-%d %H:%M:%S"
-        )
+        datetime.strptime(stamp, "%Y-%m-%d %H:%M:%S")
     except ValueError:
         raise ValueError(f"invalid date {value!r}: {_ANNOTATION_DATE_HELP}") from None
+    return stamp
 
 
 class CreateAnnotationParams(BaseModel):
