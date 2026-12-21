@@ -460,8 +460,8 @@ Reports in Mixpanel are stored as "bookmarks". Each bookmark has a type (insight
 
 Feature flags are **project-scoped** — no workspace ID required. They use **UUID string IDs** (not integer IDs like dashboards/reports/cohorts).
 
-!!! warning "PUT Semantics"
-    Feature flag `update` uses **full replacement** (PUT semantics). All required fields (`name`, `key`, `status`, `ruleset`) must be provided on every update — even if you're only changing one field.
+!!! note "Partial updates"
+    Feature flag `update` changes only the fields you set on `UpdateFeatureFlagParams` (PATCH semantics); every other setting stays as it is. `ruleset` is the exception: it is sent whole, so copy the flag's current `ruleset` and change that copy (a ruleset without `test` keeps the QA testers). To archive, call `archive_feature_flag()`; an update can't set `status=archived`. When changing `context` to or from a data group, set `data_group_id` too. An enabled flag must be disabled before it can be deleted.
 
 ### List Feature Flags
 
@@ -520,18 +520,22 @@ Feature flags are **project-scoped** — no workspace ID required. They use **UU
 === "Python"
 
     ```python
+    import copy
+
     # Get a flag by UUID
     flag = ws.get_feature_flag("abc-123-uuid")
 
-    # Update (PUT — all required fields must be provided)
+    # Update: only the fields you set change; everything else stays
     updated = ws.update_feature_flag("abc-123-uuid", mp.UpdateFeatureFlagParams(
-        name="Dark Mode",
-        key="dark_mode",
         status=mp.FeatureFlagStatus.ENABLED,
-        ruleset=flag.ruleset,  # Must provide complete ruleset
     ))
 
-    # Delete
+    # Change the rollout: ruleset is sent whole, so start from the current one
+    ruleset = copy.deepcopy(flag.ruleset)
+    ruleset["rollout"][0]["rollout_percentage"] = 0.25
+    ws.update_feature_flag(flag.id, mp.UpdateFeatureFlagParams(ruleset=ruleset))
+
+    # Delete (an enabled flag must be disabled first)
     ws.delete_feature_flag("abc-123-uuid")
     ```
 
@@ -541,10 +545,9 @@ Feature flags are **project-scoped** — no workspace ID required. They use **UU
     # Get details
     mp flags get abc-123-uuid
 
-    # Update (all required fields)
-    mp flags update abc-123-uuid \
-        --name "Dark Mode" --key dark_mode \
-        --status enabled --ruleset '{"variants": [], "rollout": []}'
+    # Update: only the options you pass change
+    mp flags update abc-123-uuid --status enabled
+    mp flags update abc-123-uuid --description "Dark mode UI" --tags "ui,frontend"
 
     # Delete
     mp flags delete abc-123-uuid

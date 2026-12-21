@@ -13,6 +13,7 @@ Verifies:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -325,6 +326,112 @@ class TestWorkspaceFeatureFlagCRUD:
         assert isinstance(flag, FeatureFlag)
         assert flag.name == "Updated"
         assert flag.status == FeatureFlagStatus.ENABLED
+
+    def test_update_sends_only_the_fields_set(self, temp_dir: Path) -> None:
+        """Changing only the ruleset PATCHes only the ruleset.
+
+        Regression: the update used to PUT ``tags=[]``,
+        ``context="distinct_id"`` and ``serving_method="client"`` too, which
+        reset any flag that had other values.
+        """
+        captured: list[tuple[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Capture the method and body; return a flag."""
+            body = json.loads(request.content) if request.content else None
+            captured.append((request.method, body))
+            return httpx.Response(
+                200, json={"status": "ok", "results": _flag_json("abc-123")}
+            )
+
+        ws = _make_workspace(temp_dir, handler)
+        ruleset = {"variants": [], "rollout": [{"rollout_percentage": 0.25}]}
+        ws.update_feature_flag("abc-123", UpdateFeatureFlagParams(ruleset=ruleset))
+
+        # The GET looks for QA testers to keep; this flag has none.
+        assert captured[-1] == ("PATCH", {"ruleset": ruleset})
+
+    def test_ruleset_without_test_keeps_the_qa_testers(self, temp_dir: Path) -> None:
+        """A ruleset sent without ``test`` keeps the flag's current QA testers.
+
+        The PATCH replaces the whole ruleset, so leaving ``test`` out would
+        clear the testers.
+        """
+        testers = {"users": {"user-1": "On"}}
+        requests: list[tuple[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Return a flag with testers on GET; capture the PATCH body."""
+            body = json.loads(request.content) if request.content else None
+            requests.append((request.method, body))
+            data = _flag_json("abc-123")
+            data["ruleset"] = {"variants": [], "rollout": [], "test": testers}
+            return httpx.Response(200, json={"status": "ok", "results": data})
+
+        ws = _make_workspace(temp_dir, handler)
+        ruleset: dict[str, Any] = {"variants": [], "rollout": []}
+        ws.update_feature_flag("abc-123", UpdateFeatureFlagParams(ruleset=ruleset))
+
+        assert [method for method, _ in requests] == ["GET", "PATCH"]
+        assert requests[1][1] == {"ruleset": {**ruleset, "test": testers}}
+        assert "test" not in ruleset  # The caller's dict is not modified.
+
+    def test_ruleset_with_test_is_sent_as_is(self, temp_dir: Path) -> None:
+        """A ruleset that sets ``test`` (even to clear it) is sent without a read."""
+        requests: list[tuple[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Capture the method and body; return a flag."""
+            requests.append((request.method, json.loads(request.content)))
+            return httpx.Response(
+                200, json={"status": "ok", "results": _flag_json("abc-123")}
+            )
+
+        ws = _make_workspace(temp_dir, handler)
+        ruleset: dict[str, Any] = {"variants": [], "rollout": [], "test": None}
+        ws.update_feature_flag("abc-123", UpdateFeatureFlagParams(ruleset=ruleset))
+
+        assert requests == [("PATCH", {"ruleset": ruleset})]
+
+    def test_update_without_ruleset_does_not_read(self, temp_dir: Path) -> None:
+        """Only a ruleset change needs the read; a status change is one PATCH."""
+        methods: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Capture the method; return a flag."""
+            methods.append(request.method)
+            return httpx.Response(
+                200, json={"status": "ok", "results": _flag_json("abc-123")}
+            )
+
+        ws = _make_workspace(temp_dir, handler)
+        ws.update_feature_flag(
+            "abc-123", UpdateFeatureFlagParams(status=FeatureFlagStatus.DISABLED)
+        )
+
+        assert methods == ["PATCH"]
+
+    def test_update_serializes_enums_as_values(self, temp_dir: Path) -> None:
+        """Status and serving method go on the wire as their string values."""
+        captured: list[Any] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Capture the body; return a flag."""
+            captured.append(json.loads(request.content))
+            return httpx.Response(
+                200, json={"status": "ok", "results": _flag_json("abc-123")}
+            )
+
+        ws = _make_workspace(temp_dir, handler)
+        ws.update_feature_flag(
+            "abc-123",
+            UpdateFeatureFlagParams(
+                status=FeatureFlagStatus.ENABLED,
+                serving_method=ServingMethod.REMOTE_ONLY,
+            ),
+        )
+
+        assert captured == [{"status": "enabled", "serving_method": "remote_only"}]
 
     def test_delete_feature_flag(self, temp_dir: Path) -> None:
         """delete_feature_flag() returns None on success."""

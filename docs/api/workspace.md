@@ -69,9 +69,7 @@ flag = ws.create_feature_flag(mp.CreateFeatureFlagParams(
     name="Dark Mode", key="dark_mode"
 ))
 ws.update_feature_flag(flag.id, mp.UpdateFeatureFlagParams(
-    name="Dark Mode", key="dark_mode",
-    status=mp.FeatureFlagStatus.ENABLED,
-    ruleset=flag.ruleset,
+    status=mp.FeatureFlagStatus.ENABLED,  # only the fields you set change
 ))
 
 # Experiments (full lifecycle)
@@ -81,7 +79,7 @@ concluded = ws.conclude_experiment(exp.id)
 decided = ws.decide_experiment(exp.id, mp.ExperimentDecideParams(success=True))
 ```
 
-Feature flag `update` uses **PUT semantics** (all required fields must be provided). Experiment `update` uses **PATCH semantics** (only changed fields needed). See the [Entity Management guide](../guide/entity-management.md) for complete coverage.
+Feature flag and experiment `update` both use **PATCH semantics**: only the fields you set change. See the [Entity Management guide](../guide/entity-management.md) for complete coverage.
 
 ### Data Governance
 
