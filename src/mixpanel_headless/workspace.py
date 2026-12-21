@@ -641,18 +641,31 @@ _CUSTOM_PROPERTY_PUT_FIELDS: tuple[str, ...] = (
     "composedProperties",
     "behavior",
     "isLocked",
-    "isVisible",
     "propertyType",
     "exampleValue",
     "dataGroupId",
+    "mappedDataGroupId",
     "displayOptions",
     "isSessionScoped",
 )
-"""Editable custom property fields, as ``GET custom_properties/{id}/`` names them.
+"""Custom property fields ``update_custom_property`` sends back on ``PUT``.
 
-``update_custom_property`` sends these back on ``PUT`` (the endpoint needs
-the whole property) and leaves out read-only metadata such as
-``customPropertyId``, ``created`` and ``referencedBy``.
+Named as ``GET custom_properties/{id}/`` names them. The endpoint's PUT
+resets any optional field the body leaves out, so every stored field is
+sent back. Read-only metadata (``customPropertyId``, ``created``,
+``referencedBy``, ...) is not. ``isVisible`` is not either: GET reports it
+from sharing rather than the stored value, so echoing it back could change
+the stored value. It is sent only when the caller sets it.
+"""
+
+_CUSTOM_PROPERTY_NON_NULL_FIELDS: frozenset[str] = frozenset(
+    {"displayFormula", "composedProperties", "behavior", "isLocked", "isSessionScoped"}
+)
+"""Fields left out of the PUT body when GET returns them as null.
+
+``isLocked`` and ``isSessionScoped`` are non-null columns, and a null
+``displayFormula`` / ``composedProperties`` next to ``behavior`` (or the
+reverse) is rejected as mutually exclusive.
 """
 
 
@@ -8468,18 +8481,20 @@ class Workspace:
     ) -> CustomProperty:
         """Update a custom property, changing only the fields set in ``params``.
 
-        The endpoint has no partial update: its ``PUT`` needs the whole
-        property (``resourceType``, the formula, its composed properties and
-        the other editable fields). So this reads the property first, applies
-        the fields set on ``params``, and sends the result back. Read-only
-        metadata (ids, timestamps, references) is not sent. A change made by
-        someone else between the read and the write is overwritten.
+        The endpoint has no partial update: its ``PUT`` requires the name,
+        ``resourceType`` and the formula (or behavior), and resets every
+        optional field the body leaves out. So this reads the property first,
+        applies the fields set on ``params``, and sends every stored field
+        back. Read-only metadata (ids, timestamps, references) is not sent,
+        and neither is ``isVisible`` unless you set it, because GET reports it
+        from sharing rather than the stored value. A change made by someone
+        else between the read and the write is overwritten.
 
         Args:
             property_id: Custom property ID (string).
             params: The fields to change. ``description=None`` clears the
-                description (sent as ``""``, since the API rejects null);
-                fields left out keep their current values.
+                description (sent as ``""``); fields left out keep their
+                current values.
 
         Returns:
             The updated ``CustomProperty``.
@@ -8507,12 +8522,18 @@ class Workspace:
         client = self._require_api_client()
         current = client.get_custom_property(property_id)
         body: dict[str, Any] = {
-            key: current[key] for key in _CUSTOM_PROPERTY_PUT_FIELDS if key in current
+            key: current[key]
+            for key in _CUSTOM_PROPERTY_PUT_FIELDS
+            if key in current
+            and not (key in _CUSTOM_PROPERTY_NON_NULL_FIELDS and current[key] is None)
         }
         changes = params.model_dump(mode="json", by_alias=True, exclude_unset=True)
         if "description" in changes and changes["description"] is None:
-            # The API rejects a null description; an empty string clears it.
+            # An empty string clears the description (checked live).
             changes["description"] = ""
+        if "displayFormula" in changes:
+            # A formula and a behavior are mutually exclusive.
+            body.pop("behavior", None)
         body.update(changes)
         raw = client.update_custom_property(property_id, body)
         return validate_response_model(

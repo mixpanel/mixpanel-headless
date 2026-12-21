@@ -915,6 +915,7 @@ def _live_shaped_custom_property() -> dict[str, Any]:
         "propertyType": "string",
         "exampleValue": "iOS",
         "dataGroupId": None,
+        "mappedDataGroupId": "7",
         "displayOptions": {},
         "isSessionScoped": False,
         "created": "2026-12-21T10:00:00",
@@ -979,14 +980,90 @@ class TestUpdateCustomPropertyMerge:
             "displayFormula": 'if( _A , _A, "unknown")',
             "composedProperties": {"_A": {"resourceType": "event", "value": "$os"}},
             "isLocked": False,
-            "isVisible": True,
             "propertyType": "string",
             "exampleValue": "iOS",
             "dataGroupId": None,
+            "mappedDataGroupId": "7",
             "displayOptions": {},
             "isSessionScoped": False,
         }
         assert prop.name == "Renamed"
+
+    def test_is_visible_is_not_sent_back(self, temp_dir: Path) -> None:
+        """GET's ``isVisible`` reflects sharing, not the stored value.
+
+        Echoing it back could change the stored value, so it is sent only
+        when the caller sets it.
+        """
+        calls: list[tuple[str, Any]] = []
+        current = {**_live_shaped_custom_property(), "isVisible": True}
+        ws = _make_workspace(temp_dir, _record_get_then_put(calls, current))
+
+        ws.update_custom_property("42", UpdateCustomPropertyParams(name="X"))
+
+        assert "isVisible" not in calls[1][1]
+
+    def test_behavior_property_omits_formula_keys(self, temp_dir: Path) -> None:
+        """A behavior-based property is sent back without null formula keys.
+
+        The server treats ``displayFormula`` / ``composedProperties`` sent as
+        null alongside ``behavior`` as "mutually exclusive".
+        """
+        calls: list[tuple[str, Any]] = []
+        current = {
+            **_live_shaped_custom_property(),
+            "displayFormula": None,
+            "composedProperties": None,
+            "behavior": {"type": "count", "event": "Purchase"},
+        }
+        ws = _make_workspace(temp_dir, _record_get_then_put(calls, current))
+
+        ws.update_custom_property("42", UpdateCustomPropertyParams(name="X"))
+
+        put = calls[1][1]
+        assert put["behavior"] == {"type": "count", "event": "Purchase"}
+        assert "displayFormula" not in put
+        assert "composedProperties" not in put
+
+    def test_null_booleans_are_not_sent(self, temp_dir: Path) -> None:
+        """``isLocked`` / ``isSessionScoped`` are non-null columns; nulls are left out."""
+        calls: list[tuple[str, Any]] = []
+        current = {
+            **_live_shaped_custom_property(),
+            "isLocked": None,
+            "isSessionScoped": None,
+        }
+        ws = _make_workspace(temp_dir, _record_get_then_put(calls, current))
+
+        ws.update_custom_property("42", UpdateCustomPropertyParams(name="X"))
+
+        assert "isLocked" not in calls[1][1]
+        assert "isSessionScoped" not in calls[1][1]
+
+    def test_setting_a_formula_drops_the_behavior(self, temp_dir: Path) -> None:
+        """Switching a behavior property to a formula doesn't send both."""
+        calls: list[tuple[str, Any]] = []
+        current = {
+            **_live_shaped_custom_property(),
+            "displayFormula": None,
+            "composedProperties": None,
+            "behavior": {"type": "count"},
+        }
+        ws = _make_workspace(temp_dir, _record_get_then_put(calls, current))
+
+        ws.update_custom_property(
+            "42",
+            UpdateCustomPropertyParams(
+                display_formula="_A",
+                composed_properties={
+                    "_A": ComposedPropertyValue(resource_type="event", value="$os")
+                },
+            ),
+        )
+
+        put = calls[1][1]
+        assert put["displayFormula"] == "_A"
+        assert "behavior" not in put
 
     def test_set_fields_are_sent_in_api_case(self, temp_dir: Path) -> None:
         """Changed fields replace the current ones under their camelCase keys."""

@@ -24,8 +24,11 @@ may include API changes.
   parameter: resourceType`, a field `UpdateCustomPropertyParams` cannot
   set. It now reads the property, applies the fields you set, and sends
   the whole property back; fields you leave out keep their values, and
-  `description=None` clears the description. `mp custom-properties update`
-  gets the same fix.
+  `description=None` clears the description. The read-back keeps
+  `mappedDataGroupId` (the server resets it when left out), does not echo
+  `isVisible` (a read reports sharing, not the stored value), sends no formula keys for a behavior-based property, and drops
+  the behavior when you set a formula. `mp custom-properties update` gets
+  the same fix.
 - The custom property formula examples in the data governance guide and
   in the `create_custom_property`, `validate_custom_property` and
   `CreateCustomPropertyParams` docstrings used `properties["amount"]` and
