@@ -633,6 +633,42 @@ def _describe_saved_entity(row: dict[str, Any]) -> str:
     return f"{row.get('id')} ({row.get('name')!r}{by})"
 
 
+_CUSTOM_PROPERTY_PUT_FIELDS: tuple[str, ...] = (
+    "name",
+    "description",
+    "resourceType",
+    "displayFormula",
+    "composedProperties",
+    "behavior",
+    "isLocked",
+    "propertyType",
+    "exampleValue",
+    "dataGroupId",
+    "mappedDataGroupId",
+    "displayOptions",
+    "isSessionScoped",
+)
+"""Custom property fields ``update_custom_property`` sends back on ``PUT``.
+
+Named as ``GET custom_properties/{id}/`` names them. The endpoint's PUT
+resets any optional field the body leaves out, so every stored field is
+sent back. Read-only metadata (``customPropertyId``, ``created``,
+``referencedBy``, ...) is not. ``isVisible`` is not either: GET reports it
+from sharing rather than the stored value, so echoing it back could change
+the stored value. It is sent only when the caller sets it.
+"""
+
+_CUSTOM_PROPERTY_NON_NULL_FIELDS: frozenset[str] = frozenset(
+    {"displayFormula", "composedProperties", "behavior", "isLocked", "isSessionScoped"}
+)
+"""Fields left out of the PUT body when GET returns them as null.
+
+``isLocked`` and ``isSessionScoped`` are non-null columns, and a null
+``displayFormula`` / ``composedProperties`` next to ``behavior`` (or the
+reverse) is rejected as mutually exclusive.
+"""
+
+
 class Workspace:
     """Unified entry point for Mixpanel data operations.
 
@@ -8393,9 +8429,12 @@ class Workspace:
             prop = ws.create_custom_property(
                 CreateCustomPropertyParams(
                     name="Full Name",
-                    display_formula='concat(properties["first"], " ", properties["last"])',
-                    composed_properties={"first": ComposedPropertyValue(resource_type="event"), "last": ComposedPropertyValue(resource_type="event")},
-                    resource_type="event",
+                    display_formula='_A + " " + _B',
+                    composed_properties={
+                        "_A": ComposedPropertyValue(resource_type="event", value="first"),
+                        "_B": ComposedPropertyValue(resource_type="event", value="last"),
+                    },
+                    resource_type="events",
                 )
             )
             ```
@@ -8440,11 +8479,22 @@ class Workspace:
     def update_custom_property(
         self, property_id: str, params: UpdateCustomPropertyParams
     ) -> CustomProperty:
-        """Update a custom property.
+        """Update a custom property, changing only the fields set in ``params``.
+
+        The endpoint has no partial update: its ``PUT`` requires the name,
+        ``resourceType`` and the formula (or behavior), and resets every
+        optional field the body leaves out. So this reads the property first,
+        applies the fields set on ``params``, and sends every stored field
+        back. Read-only metadata (ids, timestamps, references) is not sent,
+        and neither is ``isVisible`` unless you set it, because GET reports it
+        from sharing rather than the stored value. A change made by someone
+        else between the read and the write is overwritten.
 
         Args:
             property_id: Custom property ID (string).
-            params: Fields to update.
+            params: The fields to change. ``description=None`` clears the
+                description (sent as ``""``); fields left out keep their
+                current values.
 
         Returns:
             The updated ``CustomProperty``.
@@ -8455,11 +8505,14 @@ class Workspace:
             ConfigError: If credentials are not available.
             AuthenticationError: Invalid credentials (401).
             QueryError: Property not found (404) or validation error (400).
+                Raised by the read before anything is written.
             ServerError: Server-side errors (5xx).
 
         Example:
             ```python
             ws = Workspace()
+            # Renames the property; its formula, description and
+            # visibility stay as they are.
             prop = ws.update_custom_property(
                 "abc123",
                 UpdateCustomPropertyParams(name="Renamed Property"),
@@ -8467,7 +8520,21 @@ class Workspace:
             ```
         """
         client = self._require_api_client()
-        body = params.model_dump(exclude_none=True, by_alias=True)
+        current = client.get_custom_property(property_id)
+        body: dict[str, Any] = {
+            key: current[key]
+            for key in _CUSTOM_PROPERTY_PUT_FIELDS
+            if key in current
+            and not (key in _CUSTOM_PROPERTY_NON_NULL_FIELDS and current[key] is None)
+        }
+        changes = params.model_dump(mode="json", by_alias=True, exclude_unset=True)
+        if "description" in changes and changes["description"] is None:
+            # An empty string clears the description (checked live).
+            changes["description"] = ""
+        if "displayFormula" in changes:
+            # A formula and a behavior are mutually exclusive.
+            body.pop("behavior", None)
+        body.update(changes)
         raw = client.update_custom_property(property_id, body)
         return validate_response_model(
             CustomProperty, raw, endpoint="update_custom_property"
@@ -8517,9 +8584,12 @@ class Workspace:
             result = ws.validate_custom_property(
                 CreateCustomPropertyParams(
                     name="Full Name",
-                    display_formula='concat(properties["first"], " ", properties["last"])',
-                    composed_properties={"first": ComposedPropertyValue(resource_type="event"), "last": ComposedPropertyValue(resource_type="event")},
-                    resource_type="event",
+                    display_formula='_A + " " + _B',
+                    composed_properties={
+                        "_A": ComposedPropertyValue(resource_type="event", value="first"),
+                        "_B": ComposedPropertyValue(resource_type="event", value="last"),
+                    },
+                    resource_type="events",
                 )
             )
             print(result)

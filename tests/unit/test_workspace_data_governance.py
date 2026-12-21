@@ -20,6 +20,7 @@ Verifies:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -890,6 +891,236 @@ class TestUpdateCustomProperty:
 
         assert isinstance(prop, CustomProperty)
         assert prop.name == "Renamed"
+
+
+def _live_shaped_custom_property() -> dict[str, Any]:
+    """Return a custom property as ``GET custom_properties/{id}/`` returns it.
+
+    Keys are camelCase, as the live API returns them, and include read-only
+    metadata (``customPropertyId``, ``created``, ``referencedBy``, …) that
+    must not be sent back on PUT.
+
+    Returns:
+        A live-shaped custom property dict.
+    """
+    return {
+        "customPropertyId": 42,
+        "name": "OS label",
+        "description": "Set at creation",
+        "resourceType": "events",
+        "displayFormula": 'if( _A , _A, "unknown")',
+        "composedProperties": {"_A": {"resourceType": "event", "value": "$os"}},
+        "isLocked": False,
+        "isVisible": True,
+        "propertyType": "string",
+        "exampleValue": "iOS",
+        "dataGroupId": None,
+        "mappedDataGroupId": "7",
+        "displayOptions": {},
+        "isSessionScoped": False,
+        "created": "2026-12-21T10:00:00",
+        "modified": "2026-12-21T10:00:00",
+        "referencedBy": [],
+        "user": {"id": 1},
+        "can_view": True,
+    }
+
+
+def _record_get_then_put(calls: list[tuple[str, Any]], current: dict[str, Any]) -> Any:
+    """Build a handler that serves ``current`` on GET and echoes the PUT body.
+
+    Args:
+        calls: Receives ``(method, json_body_or_None)`` for each request.
+        current: The property the GET returns.
+
+    Returns:
+        An ``httpx.MockTransport`` handler.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        """Serve the current property on GET; return the PUT body merged in."""
+        if request.method == "GET":
+            calls.append(("GET", None))
+            return httpx.Response(200, json={"status": "ok", "results": current})
+        body: dict[str, Any] = json.loads(request.content)
+        calls.append((request.method, body))
+        return httpx.Response(
+            200, json={"status": "ok", "results": {**current, **body}}
+        )
+
+    return handler
+
+
+class TestUpdateCustomPropertyMerge:
+    """update_custom_property() sends the full current property with only the set fields changed.
+
+    The endpoint has no PATCH, and its PUT rejects a body without
+    ``resourceType``, the formula and the other editable fields. Sending only
+    the fields that were set failed with ``Missing required parameter:
+    resourceType`` on every call.
+    """
+
+    def test_puts_current_property_with_only_the_name_changed(
+        self, temp_dir: Path
+    ) -> None:
+        """A name-only update GETs the property, then PUTs it back renamed."""
+        calls: list[tuple[str, Any]] = []
+        current = _live_shaped_custom_property()
+        ws = _make_workspace(temp_dir, _record_get_then_put(calls, current))
+
+        prop = ws.update_custom_property(
+            "42", UpdateCustomPropertyParams(name="Renamed")
+        )
+
+        assert [method for method, _ in calls] == ["GET", "PUT"]
+        assert calls[1][1] == {
+            "name": "Renamed",
+            "description": "Set at creation",
+            "resourceType": "events",
+            "displayFormula": 'if( _A , _A, "unknown")',
+            "composedProperties": {"_A": {"resourceType": "event", "value": "$os"}},
+            "isLocked": False,
+            "propertyType": "string",
+            "exampleValue": "iOS",
+            "dataGroupId": None,
+            "mappedDataGroupId": "7",
+            "displayOptions": {},
+            "isSessionScoped": False,
+        }
+        assert prop.name == "Renamed"
+
+    def test_is_visible_is_not_sent_back(self, temp_dir: Path) -> None:
+        """GET's ``isVisible`` reflects sharing, not the stored value.
+
+        Echoing it back could change the stored value, so it is sent only
+        when the caller sets it.
+        """
+        calls: list[tuple[str, Any]] = []
+        current = {**_live_shaped_custom_property(), "isVisible": True}
+        ws = _make_workspace(temp_dir, _record_get_then_put(calls, current))
+
+        ws.update_custom_property("42", UpdateCustomPropertyParams(name="X"))
+
+        assert "isVisible" not in calls[1][1]
+
+    def test_behavior_property_omits_formula_keys(self, temp_dir: Path) -> None:
+        """A behavior-based property is sent back without null formula keys.
+
+        The server treats ``displayFormula`` / ``composedProperties`` sent as
+        null alongside ``behavior`` as "mutually exclusive".
+        """
+        calls: list[tuple[str, Any]] = []
+        current = {
+            **_live_shaped_custom_property(),
+            "displayFormula": None,
+            "composedProperties": None,
+            "behavior": {"type": "count", "event": "Purchase"},
+        }
+        ws = _make_workspace(temp_dir, _record_get_then_put(calls, current))
+
+        ws.update_custom_property("42", UpdateCustomPropertyParams(name="X"))
+
+        put = calls[1][1]
+        assert put["behavior"] == {"type": "count", "event": "Purchase"}
+        assert "displayFormula" not in put
+        assert "composedProperties" not in put
+
+    def test_null_booleans_are_not_sent(self, temp_dir: Path) -> None:
+        """``isLocked`` / ``isSessionScoped`` are non-null columns; nulls are left out."""
+        calls: list[tuple[str, Any]] = []
+        current = {
+            **_live_shaped_custom_property(),
+            "isLocked": None,
+            "isSessionScoped": None,
+        }
+        ws = _make_workspace(temp_dir, _record_get_then_put(calls, current))
+
+        ws.update_custom_property("42", UpdateCustomPropertyParams(name="X"))
+
+        assert "isLocked" not in calls[1][1]
+        assert "isSessionScoped" not in calls[1][1]
+
+    def test_setting_a_formula_drops_the_behavior(self, temp_dir: Path) -> None:
+        """Switching a behavior property to a formula doesn't send both."""
+        calls: list[tuple[str, Any]] = []
+        current = {
+            **_live_shaped_custom_property(),
+            "displayFormula": None,
+            "composedProperties": None,
+            "behavior": {"type": "count"},
+        }
+        ws = _make_workspace(temp_dir, _record_get_then_put(calls, current))
+
+        ws.update_custom_property(
+            "42",
+            UpdateCustomPropertyParams(
+                display_formula="_A",
+                composed_properties={
+                    "_A": ComposedPropertyValue(resource_type="event", value="$os")
+                },
+            ),
+        )
+
+        put = calls[1][1]
+        assert put["displayFormula"] == "_A"
+        assert "behavior" not in put
+
+    def test_set_fields_are_sent_in_api_case(self, temp_dir: Path) -> None:
+        """Changed fields replace the current ones under their camelCase keys."""
+        calls: list[tuple[str, Any]] = []
+        ws = _make_workspace(
+            temp_dir, _record_get_then_put(calls, _live_shaped_custom_property())
+        )
+
+        ws.update_custom_property(
+            "42",
+            UpdateCustomPropertyParams(
+                display_formula="_B",
+                composed_properties={
+                    "_B": ComposedPropertyValue(resource_type="event", value="$city")
+                },
+                is_visible=False,
+            ),
+        )
+
+        put = calls[1][1]
+        assert put["displayFormula"] == "_B"
+        assert put["composedProperties"] == {
+            "_B": {"resourceType": "event", "value": "$city"}
+        }
+        assert put["isVisible"] is False
+        assert put["description"] == "Set at creation"
+
+    def test_explicit_none_clears_description(self, temp_dir: Path) -> None:
+        """``description=None`` sends ``""``: the API rejects a null description.
+
+        An empty string is what clears it (checked against the live API).
+        """
+        calls: list[tuple[str, Any]] = []
+        ws = _make_workspace(
+            temp_dir, _record_get_then_put(calls, _live_shaped_custom_property())
+        )
+
+        ws.update_custom_property("42", UpdateCustomPropertyParams(description=None))
+
+        put = calls[1][1]
+        assert put["description"] == ""
+        assert put["name"] == "OS label"
+
+    def test_failed_read_raises_without_writing(self, temp_dir: Path) -> None:
+        """If the GET fails, the error propagates and nothing is PUT."""
+        methods: list[str] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Fail the GET with a 404."""
+            methods.append(request.method)
+            return httpx.Response(404, json={"status": "error", "error": "Not found"})
+
+        ws = _make_workspace(temp_dir, handler)
+
+        with pytest.raises(MixpanelHeadlessError):
+            ws.update_custom_property("42", UpdateCustomPropertyParams(name="X"))
+        assert methods == ["GET"]
 
 
 class TestDeleteCustomProperty:
