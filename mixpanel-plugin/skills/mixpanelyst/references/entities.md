@@ -41,7 +41,7 @@ When the project has several workspaces and the user means a specific one, pin i
 
 - **To share a query, make a report link, not a saved report.** `ws.create_report_link(result)` gives a URL and saves nothing that the user must clean up.
 - **A saved report needs a dashboard.** `create_bookmark()` raises before any request if `CreateBookmarkParams.dashboard_id` is not set. Build the report JSON with the matching `ws.build_*_params()` method, or reuse `result.params` from a query.
-- **Some updates replace the whole object.** `update_feature_flag()` is a full replacement (PUT): send the complete configuration, not only the changed fields. Read the method's docstring to see if an update merges or replaces.
+- **Feature flag updates are partial.** `update_feature_flag()` sends only the fields set on `UpdateFeatureFlagParams`; the rest of the flag stays as it is. `ruleset` is the exception: it is sent whole, so copy the flag's current `ruleset` and change that copy. An enabled flag cannot be deleted: disable it first.
 - **Deletes are immediate.** A delete sends the request at once, and the library asks no question. Before any delete, bulk delete, or bulk update, list the exact objects that will change, show the list to the user, and get a confirmation.
 - **Duplicate is a server-side copy.** `duplicate_feature_flag()` and `duplicate_experiment()` create a new object. `duplicate_experiment()` needs a `name` in `DuplicateExperimentParams`, because the API returns an empty body without one. Read the copy back (`get_*`) and check it before you enable or launch it.
 - **Data deletion requests are permanent in effect.** Use `preview_deletion_filters()` first, and make sure that the user understands the scope.

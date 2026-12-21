@@ -368,12 +368,42 @@ class TestUpdateFeatureFlagParamsProperties:
         assert dumped["ruleset"] == ruleset
 
     def test_missing_required_fields_raises(self) -> None:
-        """Omitting required fields raises ValidationError.
-
-        Verifies that name, key, status, and ruleset are all mandatory.
-        """
+        """An update with no fields at all raises ValidationError."""
         with pytest.raises(Exception):  # noqa: B017
-            UpdateFeatureFlagParams()  # type: ignore[call-arg]
+            UpdateFeatureFlagParams()
+
+    @given(
+        fields=st.dictionaries(
+            st.sampled_from(
+                ["name", "key", "description", "tags", "context", "ruleset"]
+            ),
+            st.just(None),
+            min_size=1,
+        ),
+        data=st.data(),
+    )
+    @settings(max_examples=50)
+    def test_payload_holds_exactly_the_fields_set(
+        self, fields: dict[str, None], data: st.DataObject
+    ) -> None:
+        """Any non-empty subset of fields serializes to exactly that subset.
+
+        Args:
+            fields: The field names to set (values drawn below).
+            data: Hypothesis data source for each field's value.
+        """
+        values: dict[str, Any] = {}
+        for name in fields:
+            if name == "tags":
+                values[name] = data.draw(st.lists(_non_empty_text, max_size=3))
+            elif name == "ruleset":
+                values[name] = data.draw(_simple_dicts)
+            else:
+                values[name] = data.draw(_non_empty_text)
+
+        params = UpdateFeatureFlagParams(**values)
+
+        assert params.model_dump(exclude_unset=True) == values
 
 
 # =============================================================================

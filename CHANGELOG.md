@@ -18,6 +18,27 @@ may include API changes.
   choices in `--help` as `<json|table|…>` instead of `[json|table|…]`.
   The minimum Typer version rises from 0.12 to 0.19, the first release
   that supports `Literal` options.
+- `update_feature_flag()` no longer resets settings you didn't pass. It
+  sent a full replacement (`PUT`), and `UpdateFeatureFlagParams` filled
+  every field you left out with a default. So changing only the rollout
+  also cleared the description and tags, switched the assignment key to
+  `distinct_id` (re-bucketing users of a `device_id` or group flag), and
+  set the serving method to `client`. It now sends a partial update
+  (`PATCH`) with only the fields you set. `mp flags update` changes only
+  the options you pass.
+
+### Changed
+
+- Every field of `UpdateFeatureFlagParams` is optional, and at least one
+  is required. Calls that pass `name`, `key`, `status` and `ruleset` still
+  work. `ruleset` is still sent whole, so start from the flag's current
+  one. Pass `description=None` to clear a description.
+- `CreateFeatureFlagParams` and `UpdateFeatureFlagParams` raise
+  `ValidationError` on an unknown field instead of dropping it. Before,
+  `experiment_id=`, `data_group_id=` or a misspelled field was silently
+  left out of the request.
+- `mp flags update` no longer requires `--name`, `--key`, `--status` and
+  `--ruleset`; it needs at least one field option.
 
 ## 0.6.0 — 2026-12-15
 

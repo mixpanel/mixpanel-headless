@@ -6,7 +6,7 @@ Basic CRUD:
 - list: List feature flags for the current project
 - create: Create a new feature flag
 - get: Get a single feature flag by ID
-- update: Update an existing feature flag (full replacement)
+- update: Update a feature flag (only the options passed change)
 - delete: Delete a feature flag
 
 Lifecycle:
@@ -205,61 +205,65 @@ def flags_update(
         typer.Argument(help="Feature flag ID."),
     ],
     name: Annotated[
-        str,
-        typer.Option("--name", help="Flag name (required for full replacement)."),
-    ],
+        str | None,
+        typer.Option("--name", help="New flag name."),
+    ] = None,
     key: Annotated[
-        str,
-        typer.Option("--key", help="Unique machine-readable key (required)."),
-    ],
+        str | None,
+        typer.Option("--key", help="New unique machine-readable key."),
+    ] = None,
     status: Annotated[
-        str,
-        typer.Option(
-            "--status", help="Target status (enabled, disabled, archived) (required)."
-        ),
-    ],
+        str | None,
+        typer.Option("--status", help="New status (enabled, disabled, archived)."),
+    ] = None,
     ruleset: Annotated[
-        str,
-        typer.Option("--ruleset", help="Complete ruleset as JSON string (required)."),
-    ],
+        str | None,
+        typer.Option(
+            "--ruleset",
+            help="New complete ruleset as a JSON string (replaces variants and rollout).",
+        ),
+    ] = None,
     description: Annotated[
         str | None,
-        typer.Option("--description", help="Flag description."),
+        typer.Option("--description", help="New flag description."),
     ] = None,
     tags: Annotated[
         str | None,
-        typer.Option("--tags", help="Comma-separated tags."),
+        typer.Option("--tags", help="New comma-separated tags (replaces the list)."),
     ] = None,
     context: Annotated[
         str | None,
-        typer.Option("--context", help="Flag context identifier (e.g. 'distinct_id')."),
+        typer.Option(
+            "--context",
+            help="New assignment key (distinct_id, device_id, or a group property).",
+        ),
     ] = None,
     serving_method: Annotated[
         str | None,
         typer.Option(
             "--serving-method",
-            help="Serving method (client, server, remote_or_local, remote_only).",
+            help="New serving method (client, server, remote_or_local, remote_only).",
         ),
     ] = None,
     format: FormatOption = "json",
     jq_filter: JqOption = None,
 ) -> None:
-    """Update an existing feature flag (full replacement).
+    """Update a feature flag: change only the options you pass.
 
-    Performs a full replacement of the feature flag. All required fields
-    (name, key, status, ruleset) must be provided.
+    Every other setting of the flag stays as it is. Pass at least one
+    option.
 
     Args:
         ctx: Typer context with global options.
         flag_id: Feature flag identifier.
-        name: Flag name (required).
-        key: Unique machine-readable key (required).
-        status: Target status (required).
-        ruleset: Complete ruleset as JSON string (required).
-        description: Optional flag description.
-        tags: Comma-separated tags.
-        context: Optional flag context identifier.
-        serving_method: Serving method.
+        name: New flag name.
+        key: New unique key.
+        status: New status.
+        ruleset: New complete ruleset as JSON string.
+        description: New flag description.
+        tags: New comma-separated tags.
+        context: New assignment key.
+        serving_method: New serving method.
         format: Output format.
         jq_filter: Optional jq filter expression.
     """
@@ -269,18 +273,19 @@ def flags_update(
         UpdateFeatureFlagParams,
     )
 
-    try:
-        parsed_ruleset: dict[str, Any] = json.loads(ruleset)
-    except json.JSONDecodeError as exc:
-        err_console.print(f"[red]Invalid JSON for --ruleset:[/red] {exc}")
-        raise typer.Exit(code=1) from None
-
-    kwargs: dict[str, Any] = {
-        "name": name,
-        "key": key,
-        "status": FeatureFlagStatus(status.lower()),
-        "ruleset": parsed_ruleset,
-    }
+    kwargs: dict[str, Any] = {}
+    if name is not None:
+        kwargs["name"] = name
+    if key is not None:
+        kwargs["key"] = key
+    if status is not None:
+        kwargs["status"] = FeatureFlagStatus(status.lower())
+    if ruleset is not None:
+        try:
+            kwargs["ruleset"] = json.loads(ruleset)
+        except json.JSONDecodeError as exc:
+            err_console.print(f"[red]Invalid JSON for --ruleset:[/red] {exc}")
+            raise typer.Exit(code=1) from None
     if description is not None:
         kwargs["description"] = description
     if tags is not None:
@@ -289,6 +294,14 @@ def flags_update(
         kwargs["context"] = context
     if serving_method is not None:
         kwargs["serving_method"] = ServingMethod(serving_method)
+
+    if not kwargs:
+        err_console.print(
+            "[red]Nothing to update:[/red] pass at least one of --name, --key, "
+            "--status, --ruleset, --description, --tags, --context, "
+            "--serving-method."
+        )
+        raise typer.Exit(code=1)
 
     params = UpdateFeatureFlagParams(**kwargs)
     workspace = get_workspace(ctx)

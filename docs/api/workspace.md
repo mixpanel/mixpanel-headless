@@ -69,9 +69,7 @@ flag = ws.create_feature_flag(mp.CreateFeatureFlagParams(
     name="Dark Mode", key="dark_mode"
 ))
 ws.update_feature_flag(flag.id, mp.UpdateFeatureFlagParams(
-    name="Dark Mode", key="dark_mode",
-    status=mp.FeatureFlagStatus.ENABLED,
-    ruleset=flag.ruleset,
+    status=mp.FeatureFlagStatus.ENABLED,  # only the fields you set change
 ))
 
 # Experiments (full lifecycle)

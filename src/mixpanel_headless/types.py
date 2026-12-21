@@ -3298,12 +3298,18 @@ class CreateFeatureFlagParams(BaseModel):
         ruleset: Ruleset with ``variants`` and ``rollout`` keys
             (required by API, defaults to a simple On/Off toggle).
 
+    Unknown fields raise ``ValidationError`` instead of being dropped, so a
+    misspelled or unsupported field (``experiment_id``, ``data_group_id``)
+    is never silently left out of the request.
+
     Example:
         ```python
         params = CreateFeatureFlagParams(name="Dark Mode", key="dark_mode")
         data = params.model_dump(exclude_none=True)
         ```
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     name: str
     """Flag name (required)."""
@@ -3351,59 +3357,82 @@ class CreateFeatureFlagParams(BaseModel):
 
 
 class UpdateFeatureFlagParams(BaseModel):
-    """Parameters for updating an existing feature flag (PUT semantics).
+    """Parameters for a partial update of an existing feature flag.
 
-    All required fields must always be provided since this performs a
-    full replacement, not a partial update. The API requires ``tags``,
-    ``context``, and ``serving_method`` in addition to ``name``, ``key``,
-    ``status``, and ``ruleset``.
+    Only the fields you set are sent, and every other setting of the flag
+    is left as it is. Set at least one field. Pass ``description=None`` to
+    clear the description. A field left out is not sent, so it is never
+    reset to a default. ``ruleset`` is sent whole: it replaces the flag's
+    variants and rollout, so start from the current flag's ``ruleset``
+    when you change one part of it. Unknown fields raise
+    ``ValidationError`` instead of being dropped.
 
     Attributes:
-        name: Flag name (required).
-        key: Unique key (required).
-        status: Target status (required).
-        ruleset: Complete ruleset — replaces existing (required).
-        description: Optional description.
-        tags: Tags for organization (required by API, defaults to empty list).
-        context: Flag context identifier (required by API, defaults
-            to ``"distinct_id"``).
-        serving_method: How flag values are delivered (required by API,
-            defaults to ``ServingMethod.CLIENT``).
+        name: New flag name.
+        key: New unique key.
+        status: New status (enabled, disabled, archived).
+        ruleset: New complete ruleset (variants and rollout).
+        description: New description; ``None`` clears it.
+        tags: New tags; replaces the current list.
+        context: New assignment key (``"distinct_id"``, ``"device_id"``,
+            or a data group's property such as ``"company_id"``).
+        serving_method: New serving method.
 
     Example:
         ```python
-        params = UpdateFeatureFlagParams(
-            name="Dark Mode",
-            key="dark_mode",
-            status=FeatureFlagStatus.ENABLED,
-            ruleset={"variants": [], "rollout": []},
+        flag = ws.get_feature_flag("abc-123")
+        ruleset = copy.deepcopy(flag.ruleset)
+        ruleset["rollout"][0]["rollout_percentage"] = 0.25
+
+        # Changes the rollout only; tags, context, serving method and
+        # description stay as they are.
+        ws.update_feature_flag(flag.id, UpdateFeatureFlagParams(ruleset=ruleset))
+        ws.update_feature_flag(
+            flag.id, UpdateFeatureFlagParams(status=FeatureFlagStatus.ENABLED)
         )
         ```
     """
 
-    name: str
-    """Flag name (required)."""
+    model_config = ConfigDict(extra="forbid")
 
-    key: str
-    """Unique key (required)."""
+    name: str | None = None
+    """New flag name."""
 
-    status: FeatureFlagStatus
-    """Target status (required)."""
+    key: str | None = None
+    """New unique key."""
 
-    ruleset: dict[str, Any]
-    """Complete ruleset — replaces existing (required)."""
+    status: FeatureFlagStatus | None = None
+    """New status."""
+
+    ruleset: dict[str, Any] | None = None
+    """New complete ruleset (variants and rollout)."""
 
     description: str | None = None
-    """Optional description."""
+    """New description; ``None`` clears it."""
 
-    tags: list[str] = Field(default_factory=list)
-    """Tags for organization (required by API, defaults to empty list)."""
+    tags: list[str] | None = None
+    """New tags; replaces the current list."""
 
-    context: str = "distinct_id"
-    """Flag context identifier (required by API)."""
+    context: str | None = None
+    """New assignment key."""
 
-    serving_method: ServingMethod = ServingMethod.CLIENT
-    """How flag values are delivered (required by API)."""
+    serving_method: ServingMethod | None = None
+    """New serving method."""
+
+    @model_validator(mode="after")
+    def _require_a_change(self) -> UpdateFeatureFlagParams:
+        """Reject an update that sets no field.
+
+        Returns:
+            The validated instance.
+
+        Raises:
+            ValueError: If no field was set.
+        """
+        if not self.model_fields_set:
+            msg = "UpdateFeatureFlagParams needs at least one field to change"
+            raise ValueError(msg)
+        return self
 
 
 class SetTestUsersParams(BaseModel):

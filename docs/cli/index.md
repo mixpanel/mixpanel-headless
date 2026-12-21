@@ -211,7 +211,7 @@ Manage Mixpanel feature flags via the App API. Feature flags are project-scoped 
 | `mp flags list` | List feature flags |
 | `mp flags create` | Create a new feature flag |
 | `mp flags get` | Get feature flag by ID |
-| `mp flags update` | Update a feature flag (full replacement) |
+| `mp flags update` | Update a feature flag (only the options you pass change) |
 | `mp flags delete` | Delete a feature flag |
 | `mp flags archive` | Archive a feature flag |
 | `mp flags restore` | Restore an archived feature flag |

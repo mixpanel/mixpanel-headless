@@ -520,18 +520,22 @@ Feature flags are **project-scoped** — no workspace ID required. They use **UU
 === "Python"
 
     ```python
+    import copy
+
     # Get a flag by UUID
     flag = ws.get_feature_flag("abc-123-uuid")
 
-    # Update (PUT — all required fields must be provided)
+    # Update: only the fields you set change; everything else stays
     updated = ws.update_feature_flag("abc-123-uuid", mp.UpdateFeatureFlagParams(
-        name="Dark Mode",
-        key="dark_mode",
         status=mp.FeatureFlagStatus.ENABLED,
-        ruleset=flag.ruleset,  # Must provide complete ruleset
     ))
 
-    # Delete
+    # Change the rollout: ruleset is sent whole, so start from the current one
+    ruleset = copy.deepcopy(flag.ruleset)
+    ruleset["rollout"][0]["rollout_percentage"] = 0.25
+    ws.update_feature_flag(flag.id, mp.UpdateFeatureFlagParams(ruleset=ruleset))
+
+    # Delete (an enabled flag must be disabled first)
     ws.delete_feature_flag("abc-123-uuid")
     ```
 
@@ -541,10 +545,9 @@ Feature flags are **project-scoped** — no workspace ID required. They use **UU
     # Get details
     mp flags get abc-123-uuid
 
-    # Update (all required fields)
-    mp flags update abc-123-uuid \
-        --name "Dark Mode" --key dark_mode \
-        --status enabled --ruleset '{"variants": [], "rollout": []}'
+    # Update: only the options you pass change
+    mp flags update abc-123-uuid --status enabled
+    mp flags update abc-123-uuid --description "Dark mode UI" --tags "ui,frontend"
 
     # Delete
     mp flags delete abc-123-uuid

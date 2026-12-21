@@ -319,6 +319,11 @@ class TestCreateFeatureFlagParams:
         assert "status" in data
         assert "serving_method" in data
 
+    def test_unknown_field_raises(self) -> None:
+        """An undeclared field such as ``experiment_id`` is an error, not dropped."""
+        with pytest.raises(ValidationError, match="experiment_id"):
+            CreateFeatureFlagParams(name="X", key="x", experiment_id="exp-1")  # type: ignore[call-arg]
+
 
 # =============================================================================
 # UpdateFeatureFlagParams Tests
@@ -328,8 +333,8 @@ class TestCreateFeatureFlagParams:
 class TestUpdateFeatureFlagParams:
     """Tests for UpdateFeatureFlagParams Pydantic model."""
 
-    def test_required_fields(self) -> None:
-        """UpdateFeatureFlagParams requires name, key, status, and ruleset."""
+    def test_classic_four_fields_still_accepted(self) -> None:
+        """The name / key / status / ruleset call shape from before still works."""
         params = UpdateFeatureFlagParams(
             name="Dark Mode",
             key="dark_mode",
@@ -341,27 +346,47 @@ class TestUpdateFeatureFlagParams:
         assert params.status == FeatureFlagStatus.ENABLED
         assert params.ruleset == {"variants": []}
 
-    def test_missing_required_field_raises(self) -> None:
-        """UpdateFeatureFlagParams raises ValidationError when required fields missing."""
-        with pytest.raises(ValidationError):
-            UpdateFeatureFlagParams(name="X")  # type: ignore[call-arg]
+    def test_every_field_is_optional(self) -> None:
+        """A single field is a valid update; the rest stay unset."""
+        params = UpdateFeatureFlagParams(status=FeatureFlagStatus.ENABLED)
 
-    def test_exclude_none(self) -> None:
-        """UpdateFeatureFlagParams excludes None optional fields when serializing."""
+        assert params.name is None
+        assert params.ruleset is None
+        assert params.tags is None
+        assert params.context is None
+        assert params.serving_method is None
+
+    def test_no_fields_raises(self) -> None:
+        """An update that changes nothing is rejected."""
+        with pytest.raises(ValidationError, match="at least one field"):
+            UpdateFeatureFlagParams()
+
+    def test_unset_fields_are_not_serialized(self) -> None:
+        """Only the fields you set are sent, so nothing else is reset.
+
+        Before, ``tags`` / ``context`` / ``serving_method`` defaulted to
+        ``[]`` / ``"distinct_id"`` / ``"client"`` and were always sent.
+        """
         params = UpdateFeatureFlagParams(
-            name="X",
-            key="x",
-            status=FeatureFlagStatus.DISABLED,
-            ruleset={},
+            ruleset={"rollout": [{"rollout_percentage": 0.25}]}
         )
-        data = params.model_dump(exclude_none=True)
-        assert "description" not in data
-        # tags, context, serving_method have non-None defaults (API requires them)
-        assert "tags" in data
-        assert "context" in data
-        assert "serving_method" in data
-        assert data["name"] == "X"
-        assert data["status"] == "disabled"
+
+        assert params.model_dump(exclude_unset=True, mode="json") == {
+            "ruleset": {"rollout": [{"rollout_percentage": 0.25}]}
+        }
+
+    def test_explicit_none_clears_description(self) -> None:
+        """Passing ``description=None`` sends a null, which clears it."""
+        params = UpdateFeatureFlagParams(description=None)
+
+        assert params.model_dump(exclude_unset=True, mode="json") == {
+            "description": None
+        }
+
+    def test_unknown_field_raises(self) -> None:
+        """An undeclared field is an error, not silently dropped."""
+        with pytest.raises(ValidationError, match="data_group_id"):
+            UpdateFeatureFlagParams(status="enabled", data_group_id="1")  # type: ignore[call-arg]
 
     def test_all_fields(self) -> None:
         """UpdateFeatureFlagParams with all fields populated stores correctly."""

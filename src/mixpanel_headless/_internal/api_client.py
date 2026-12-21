@@ -6455,13 +6455,15 @@ class MixpanelAPIClient:
         return result
 
     def update_feature_flag(self, flag_id: str, body: dict[str, Any]) -> dict[str, Any]:
-        """Update a feature flag (full replacement).
+        """Update a feature flag partially.
 
-        Calls ``PUT /api/app/projects/{pid}/workspaces/{wid}/feature-flags/{id}/``.
+        Calls ``PATCH /api/app/projects/{pid}/workspaces/{wid}/feature-flags/{id}/``.
+        The server changes only the fields in ``body`` and rejects unknown
+        fields.
 
         Args:
             flag_id: Feature flag UUID.
-            body: Complete flag configuration (PUT semantics).
+            body: The fields to change.
 
         Returns:
             Dictionary representing the updated flag.
@@ -6479,7 +6481,7 @@ class MixpanelAPIClient:
             ```
         """
         path = self.require_scoped_path(f"feature-flags/{flag_id}/")
-        result = self.app_request("PUT", path, json_body=body)
+        result = self.app_request("PATCH", path, json_body=body)
         if not isinstance(result, dict):
             raise MixpanelHeadlessError(
                 f"Unexpected response from update_feature_flag: "

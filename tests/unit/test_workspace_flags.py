@@ -13,6 +13,7 @@ Verifies:
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -325,6 +326,50 @@ class TestWorkspaceFeatureFlagCRUD:
         assert isinstance(flag, FeatureFlag)
         assert flag.name == "Updated"
         assert flag.status == FeatureFlagStatus.ENABLED
+
+    def test_update_sends_only_the_fields_set(self, temp_dir: Path) -> None:
+        """Changing only the ruleset PATCHes only the ruleset.
+
+        Regression: the update used to PUT ``tags=[]``,
+        ``context="distinct_id"`` and ``serving_method="client"`` too, which
+        reset any flag that had other values.
+        """
+        captured: list[tuple[str, Any]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Capture the method and body; return a flag."""
+            captured.append((request.method, json.loads(request.content)))
+            return httpx.Response(
+                200, json={"status": "ok", "results": _flag_json("abc-123")}
+            )
+
+        ws = _make_workspace(temp_dir, handler)
+        ruleset = {"variants": [], "rollout": [{"rollout_percentage": 0.25}]}
+        ws.update_feature_flag("abc-123", UpdateFeatureFlagParams(ruleset=ruleset))
+
+        assert captured == [("PATCH", {"ruleset": ruleset})]
+
+    def test_update_serializes_enums_as_values(self, temp_dir: Path) -> None:
+        """Status and serving method go on the wire as their string values."""
+        captured: list[Any] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Capture the body; return a flag."""
+            captured.append(json.loads(request.content))
+            return httpx.Response(
+                200, json={"status": "ok", "results": _flag_json("abc-123")}
+            )
+
+        ws = _make_workspace(temp_dir, handler)
+        ws.update_feature_flag(
+            "abc-123",
+            UpdateFeatureFlagParams(
+                status=FeatureFlagStatus.ENABLED,
+                serving_method=ServingMethod.REMOTE_ONLY,
+            ),
+        )
+
+        assert captured == [{"status": "enabled", "serving_method": "remote_only"}]
 
     def test_delete_feature_flag(self, temp_dir: Path) -> None:
         """delete_feature_flag() returns None on success."""

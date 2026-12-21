@@ -253,6 +253,40 @@ class TestFlagsUpdate:
         assert params.tags == ["a", "b"]
 
 
+class TestFlagsUpdatePartial:
+    """``mp flags update`` changes only the options you pass."""
+
+    def test_update_status_only(
+        self, cli_runner: CliRunner, mock_workspace: MagicMock
+    ) -> None:
+        """``--status`` alone is a complete update; nothing else is set."""
+        with patch(
+            "mixpanel_headless.cli.commands.flags.get_workspace",
+            return_value=mock_workspace,
+        ):
+            result = cli_runner.invoke(
+                app, ["flags", "update", "abc-123", "--status", "enabled"]
+            )
+        assert result.exit_code == 0, result.output
+        params = mock_workspace.update_feature_flag.call_args[0][1]
+        assert params.model_dump(exclude_unset=True, mode="json") == {
+            "status": "enabled"
+        }
+
+    def test_update_without_options_fails(
+        self, cli_runner: CliRunner, mock_workspace: MagicMock
+    ) -> None:
+        """With no field options there is nothing to update: exit 1, no call."""
+        with patch(
+            "mixpanel_headless.cli.commands.flags.get_workspace",
+            return_value=mock_workspace,
+        ):
+            result = cli_runner.invoke(app, ["flags", "update", "abc-123"])
+        assert result.exit_code == 1
+        assert "Nothing to update" in result.output
+        mock_workspace.update_feature_flag.assert_not_called()
+
+
 class TestFlagsDelete:
     """Tests for mp flags delete command."""
 

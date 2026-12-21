@@ -269,7 +269,7 @@ class TestUpdateFeatureFlag:
     """Tests for update_feature_flag() API client method."""
 
     def test_updates_flag(self, oauth_credentials: Session) -> None:
-        """update_feature_flag() sends PUT with body."""
+        """update_feature_flag() sends PATCH with the body as given."""
         captured: list[tuple[str, Any]] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -295,8 +295,13 @@ class TestUpdateFeatureFlag:
                 },
             )
 
-        assert captured[0][0] == "PUT"
-        assert captured[0][1]["name"] == "Updated"
+        assert captured[0][0] == "PATCH"
+        assert captured[0][1] == {
+            "name": "Updated",
+            "key": "test",
+            "status": "enabled",
+            "ruleset": {},
+        }
         assert result["name"] == "Updated"
 
     def test_url_path(self, oauth_credentials: Session) -> None:
