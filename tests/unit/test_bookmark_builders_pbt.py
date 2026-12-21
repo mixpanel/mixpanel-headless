@@ -8,6 +8,7 @@ helpers is correct across randomized inputs.
 
 from __future__ import annotations
 
+import inspect
 from unittest.mock import MagicMock
 
 from hypothesis import given, settings
@@ -346,14 +347,17 @@ class TestGroupSectionEquivalence:
 # kwargs require valid Python identifiers, so restrict alphabet accordingly.
 # The ``**equals`` kwargs shorthand on ``Filter.list_contains`` cannot
 # express an item filter whose property is literally named like one of
-# the method's own parameters (``property`` / ``quantifier`` /
-# ``resource_type``) — Python raises ``TypeError: got multiple values
-# for argument`` before the library ever runs. That's a documented
-# calling-convention limitation with an escape hatch (pass explicit
-# ``Filter``s via ``*item_filters``), not a wire behavior, so the
-# strategy must not generate those names (Hypothesis found the
-# collision on 2026-08-17: ``pairs={'property': '0'}``).
-_LIST_CONTAINS_RESERVED = frozenset({"property", "quantifier", "resource_type"})
+# the method's own parameters (the implicit classmethod ``cls`` /
+# ``property`` / ``quantifier`` / ``resource_type``) — Python raises
+# ``TypeError: got multiple values for argument`` before the library
+# ever runs. That's a documented calling-convention limitation with an
+# escape hatch (pass explicit ``Filter``s via ``*item_filters``), not a
+# wire behavior, so the strategy must not generate those names
+# (Hypothesis found the collisions on 2026-08-17: ``pairs={'property':
+# '0'}``, and on 2026-12-21: ``pairs={'cls': '0'}``).
+# ``test_reserved_names_cover_every_named_parameter`` keeps this set in
+# step with the signature.
+_LIST_CONTAINS_RESERVED = frozenset({"cls", "property", "quantifier", "resource_type"})
 
 _subprop_names = st.text(
     min_size=1,
@@ -364,6 +368,20 @@ _subprop_names = st.text(
 
 class TestListContainsRoundTrip:
     """Round-trip invariants for ``Filter.list_contains`` serialization."""
+
+    def test_reserved_names_cover_every_named_parameter(self) -> None:
+        """The kwargs strategy excludes every named parameter, ``cls`` included."""
+        # The raw classmethod's function keeps ``cls`` in its signature;
+        # the bound ``Filter.list_contains`` would drop it.
+        raw = Filter.__dict__["list_contains"].__func__
+        params = inspect.signature(raw).parameters
+        named = {
+            name
+            for name, param in params.items()
+            if param.kind
+            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        }
+        assert named == _LIST_CONTAINS_RESERVED
 
     @given(
         prop=property_names,
