@@ -79,7 +79,7 @@ concluded = ws.conclude_experiment(exp.id)
 decided = ws.decide_experiment(exp.id, mp.ExperimentDecideParams(success=True))
 ```
 
-Feature flag `update` uses **PUT semantics** (all required fields must be provided). Experiment `update` uses **PATCH semantics** (only changed fields needed). See the [Entity Management guide](../guide/entity-management.md) for complete coverage.
+Feature flag and experiment `update` both use **PATCH semantics**: only the fields you set change. See the [Entity Management guide](../guide/entity-management.md) for complete coverage.
 
 ### Data Governance
 

@@ -460,8 +460,8 @@ Reports in Mixpanel are stored as "bookmarks". Each bookmark has a type (insight
 
 Feature flags are **project-scoped** — no workspace ID required. They use **UUID string IDs** (not integer IDs like dashboards/reports/cohorts).
 
-!!! warning "PUT Semantics"
-    Feature flag `update` uses **full replacement** (PUT semantics). All required fields (`name`, `key`, `status`, `ruleset`) must be provided on every update — even if you're only changing one field.
+!!! note "Partial updates"
+    Feature flag `update` changes only the fields you set on `UpdateFeatureFlagParams` (PATCH semantics); every other setting stays as it is. `ruleset` is the exception: it is sent whole, so copy the flag's current `ruleset` and change that copy. An enabled flag must be disabled before it can be deleted.
 
 ### List Feature Flags
 
