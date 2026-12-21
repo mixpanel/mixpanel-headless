@@ -214,7 +214,10 @@ def flags_update(
     ] = None,
     status: Annotated[
         str | None,
-        typer.Option("--status", help="New status (enabled, disabled, archived)."),
+        typer.Option(
+            "--status",
+            help="New status (enabled, disabled). To archive, use mp flags archive.",
+        ),
     ] = None,
     ruleset: Annotated[
         str | None,
@@ -245,6 +248,17 @@ def flags_update(
             help="New serving method (client, server, remote_or_local, remote_only).",
         ),
     ] = None,
+    data_group_id: Annotated[
+        str | None,
+        typer.Option(
+            "--data-group-id",
+            help="New data group ID; pass it with --context when switching to a group key.",
+        ),
+    ] = None,
+    experiment_id: Annotated[
+        str | None,
+        typer.Option("--experiment-id", help="New linked experiment ID."),
+    ] = None,
     format: FormatOption = "json",
     jq_filter: JqOption = None,
 ) -> None:
@@ -264,6 +278,8 @@ def flags_update(
         tags: New comma-separated tags.
         context: New assignment key.
         serving_method: New serving method.
+        data_group_id: New data group ID.
+        experiment_id: New linked experiment ID.
         format: Output format.
         jq_filter: Optional jq filter expression.
     """
@@ -280,6 +296,12 @@ def flags_update(
         kwargs["key"] = key
     if status is not None:
         kwargs["status"] = FeatureFlagStatus(status.lower())
+        if kwargs["status"] is FeatureFlagStatus.ARCHIVED:
+            err_console.print(
+                "[red]--status archived is not an update:[/red] run "
+                f"mp flags archive {flag_id} instead."
+            )
+            raise typer.Exit(code=1)
     if ruleset is not None:
         try:
             kwargs["ruleset"] = json.loads(ruleset)
@@ -294,12 +316,16 @@ def flags_update(
         kwargs["context"] = context
     if serving_method is not None:
         kwargs["serving_method"] = ServingMethod(serving_method)
+    if data_group_id is not None:
+        kwargs["data_group_id"] = data_group_id
+    if experiment_id is not None:
+        kwargs["experiment_id"] = experiment_id
 
     if not kwargs:
         err_console.print(
             "[red]Nothing to update:[/red] pass at least one of --name, --key, "
             "--status, --ruleset, --description, --tags, --context, "
-            "--serving-method."
+            "--serving-method, --data-group-id, --experiment-id."
         )
         raise typer.Exit(code=1)
 

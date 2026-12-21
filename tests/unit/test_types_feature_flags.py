@@ -320,9 +320,19 @@ class TestCreateFeatureFlagParams:
         assert "serving_method" in data
 
     def test_unknown_field_raises(self) -> None:
-        """An undeclared field such as ``experiment_id`` is an error, not dropped."""
-        with pytest.raises(ValidationError, match="experiment_id"):
-            CreateFeatureFlagParams(name="X", key="x", experiment_id="exp-1")  # type: ignore[call-arg]
+        """An undeclared field such as ``hash_salt`` is an error, not dropped."""
+        with pytest.raises(ValidationError, match="hash_salt"):
+            CreateFeatureFlagParams(name="X", key="x", hash_salt="s")  # type: ignore[call-arg]
+
+    def test_data_group_and_experiment_ids_are_sent(self) -> None:
+        """``data_group_id`` and ``experiment_id`` are create fields the API accepts."""
+        params = CreateFeatureFlagParams(
+            name="X", key="x", data_group_id="7", experiment_id="exp-1"
+        )
+        data = params.model_dump(exclude_none=True)
+
+        assert data["data_group_id"] == "7"
+        assert data["experiment_id"] == "exp-1"
 
 
 # =============================================================================
@@ -385,8 +395,25 @@ class TestUpdateFeatureFlagParams:
 
     def test_unknown_field_raises(self) -> None:
         """An undeclared field is an error, not silently dropped."""
-        with pytest.raises(ValidationError, match="data_group_id"):
-            UpdateFeatureFlagParams(status="enabled", data_group_id="1")  # type: ignore[call-arg]
+        with pytest.raises(ValidationError, match="hash_salt"):
+            UpdateFeatureFlagParams(status="enabled", hash_salt="s")  # type: ignore[call-arg]
+
+    def test_data_group_and_experiment_ids_are_sent(self) -> None:
+        """A context change can carry its data group; both IDs are update fields."""
+        params = UpdateFeatureFlagParams(
+            context="company_id", data_group_id="7", experiment_id=None
+        )
+
+        assert params.model_dump(exclude_unset=True, mode="json") == {
+            "context": "company_id",
+            "data_group_id": "7",
+            "experiment_id": None,
+        }
+
+    def test_archived_status_raises(self) -> None:
+        """Archiving is not an update; the error points to archive_feature_flag()."""
+        with pytest.raises(ValidationError, match="archive_feature_flag"):
+            UpdateFeatureFlagParams(status=FeatureFlagStatus.ARCHIVED)
 
     def test_all_fields(self) -> None:
         """UpdateFeatureFlagParams with all fields populated stores correctly."""

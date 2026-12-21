@@ -32,13 +32,22 @@ may include API changes.
 - Every field of `UpdateFeatureFlagParams` is optional, and at least one
   is required. Calls that pass `name`, `key`, `status` and `ruleset` still
   work. `ruleset` is still sent whole, so start from the flag's current
-  one. Pass `description=None` to clear a description.
-- `CreateFeatureFlagParams` and `UpdateFeatureFlagParams` raise
-  `ValidationError` on an unknown field instead of dropping it. Before,
-  `experiment_id=`, `data_group_id=` or a misspelled field was silently
-  left out of the request.
+  one; a ruleset without a `test` key keeps the flag's QA testers (the
+  update reads the flag to copy them). Pass `description=None` to clear
+  a description.
+- `CreateFeatureFlagParams` and `UpdateFeatureFlagParams` accept
+  `data_group_id` and `experiment_id`, and raise `ValidationError` on an
+  unknown field instead of dropping it. Before, both IDs and any
+  misspelled field were silently left out of the request. Set
+  `data_group_id` along with `context` when switching a flag to or from
+  a data group: the server does not derive one from the other.
+- `UpdateFeatureFlagParams(status="archived")` raises `ValidationError`.
+  Archive a flag with `archive_feature_flag()` (`mp flags archive`), the
+  supported way to archive.
 - `mp flags update` no longer requires `--name`, `--key`, `--status` and
-  `--ruleset`; it needs at least one field option.
+  `--ruleset`; it needs at least one field option. It adds
+  `--data-group-id` and `--experiment-id`, and `--status archived` points
+  to `mp flags archive`.
 
 ## 0.6.0 — 2026-12-15
 

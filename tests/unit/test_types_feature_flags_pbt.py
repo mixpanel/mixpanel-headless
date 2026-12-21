@@ -84,6 +84,11 @@ _simple_dicts = st.fixed_dictionaries(
 # Strategy for FeatureFlagStatus enum members
 _flag_statuses = st.sampled_from(list(FeatureFlagStatus))
 
+# Statuses an update may set: archiving goes through archive_feature_flag()
+_update_statuses = st.sampled_from(
+    [s for s in FeatureFlagStatus if s is not FeatureFlagStatus.ARCHIVED]
+)
+
 # Strategy for ServingMethod enum members
 _serving_methods = st.sampled_from(list(ServingMethod))
 
@@ -336,7 +341,7 @@ class TestUpdateFeatureFlagParamsProperties:
     @given(
         name=_non_empty_text,
         key=_non_empty_text,
-        status=_flag_statuses,
+        status=_update_statuses,
         ruleset=_simple_dicts,
     )
     @settings(max_examples=50)

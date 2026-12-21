@@ -3297,10 +3297,15 @@ class CreateFeatureFlagParams(BaseModel):
             defaults to ``ServingMethod.CLIENT``).
         ruleset: Ruleset with ``variants`` and ``rollout`` keys
             (required by API, defaults to a simple On/Off toggle).
+        data_group_id: Data group the flag assigns by. Set it with a
+            ``context`` that is a data group's key (such as
+            ``"company_id"``); the server does not derive it from
+            ``context``.
+        experiment_id: Experiment the flag is linked to.
 
     Unknown fields raise ``ValidationError`` instead of being dropped, so a
-    misspelled or unsupported field (``experiment_id``, ``data_group_id``)
-    is never silently left out of the request.
+    misspelled or unsupported field is never silently left out of the
+    request.
 
     Example:
         ```python
@@ -3355,6 +3360,12 @@ class CreateFeatureFlagParams(BaseModel):
     )
     """Ruleset with variants and rollout (required by API)."""
 
+    data_group_id: str | None = None
+    """Data group the flag assigns by; set it with a data group ``context``."""
+
+    experiment_id: str | None = None
+    """Experiment the flag is linked to."""
+
 
 class UpdateFeatureFlagParams(BaseModel):
     """Parameters for a partial update of an existing feature flag.
@@ -3364,19 +3375,27 @@ class UpdateFeatureFlagParams(BaseModel):
     clear the description. A field left out is not sent, so it is never
     reset to a default. ``ruleset`` is sent whole: it replaces the flag's
     variants and rollout, so start from the current flag's ``ruleset``
-    when you change one part of it. Unknown fields raise
-    ``ValidationError`` instead of being dropped.
+    when you change one part of it (a ruleset without ``test`` keeps the
+    flag's QA testers). Unknown fields raise ``ValidationError`` instead
+    of being dropped.
+
+    ``status`` can be ``enabled`` or ``disabled``. To archive a flag, call
+    ``Workspace.archive_feature_flag()``, the supported way to archive.
 
     Attributes:
         name: New flag name.
         key: New unique key.
-        status: New status (enabled, disabled, archived).
+        status: New status (enabled or disabled).
         ruleset: New complete ruleset (variants and rollout).
         description: New description; ``None`` clears it.
         tags: New tags; replaces the current list.
         context: New assignment key (``"distinct_id"``, ``"device_id"``,
-            or a data group's property such as ``"company_id"``).
+            or a data group's key such as ``"company_id"``). The server
+            does not update ``data_group_id`` to match, so set both when
+            you switch to or from a data group.
         serving_method: New serving method.
+        data_group_id: New data group; ``None`` clears it.
+        experiment_id: New linked experiment; ``None`` unlinks it.
 
     Example:
         ```python
@@ -3419,18 +3438,30 @@ class UpdateFeatureFlagParams(BaseModel):
     serving_method: ServingMethod | None = None
     """New serving method."""
 
+    data_group_id: str | None = None
+    """New data group; ``None`` clears it."""
+
+    experiment_id: str | None = None
+    """New linked experiment; ``None`` unlinks it."""
+
     @model_validator(mode="after")
     def _require_a_change(self) -> UpdateFeatureFlagParams:
-        """Reject an update that sets no field.
+        """Reject an update that sets no field, or one that archives the flag.
 
         Returns:
             The validated instance.
 
         Raises:
-            ValueError: If no field was set.
+            ValueError: If no field was set, or ``status`` is ``archived``.
         """
         if not self.model_fields_set:
             msg = "UpdateFeatureFlagParams needs at least one field to change"
+            raise ValueError(msg)
+        if self.status is FeatureFlagStatus.ARCHIVED:
+            msg = (
+                "status='archived' is not an update; call "
+                "Workspace.archive_feature_flag() to archive a flag"
+            )
             raise ValueError(msg)
         return self
 

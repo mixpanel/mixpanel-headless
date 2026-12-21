@@ -461,7 +461,7 @@ Reports in Mixpanel are stored as "bookmarks". Each bookmark has a type (insight
 Feature flags are **project-scoped** — no workspace ID required. They use **UUID string IDs** (not integer IDs like dashboards/reports/cohorts).
 
 !!! note "Partial updates"
-    Feature flag `update` changes only the fields you set on `UpdateFeatureFlagParams` (PATCH semantics); every other setting stays as it is. `ruleset` is the exception: it is sent whole, so copy the flag's current `ruleset` and change that copy. An enabled flag must be disabled before it can be deleted.
+    Feature flag `update` changes only the fields you set on `UpdateFeatureFlagParams` (PATCH semantics); every other setting stays as it is. `ruleset` is the exception: it is sent whole, so copy the flag's current `ruleset` and change that copy (a ruleset without `test` keeps the QA testers). To archive, call `archive_feature_flag()`; an update can't set `status=archived`. When changing `context` to or from a data group, set `data_group_id` too. An enabled flag must be disabled before it can be deleted.
 
 ### List Feature Flags
 

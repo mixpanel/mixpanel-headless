@@ -6428,6 +6428,12 @@ class Workspace:
         on ``params``, so settings you don't mention (tags, assignment key,
         serving method, description) are never reset.
 
+        The server replaces the whole ruleset when one is sent. If
+        ``params.ruleset`` has no ``test`` key, the flag is read first and
+        its QA testers (``ruleset["test"]``) are sent along, so changing
+        the rollout does not clear them. Set ``test`` in the ruleset to
+        replace or clear them.
+
         Args:
             flag_id: Feature flag UUID.
             params: The fields to change. ``ruleset`` replaces the whole
@@ -6455,9 +6461,13 @@ class Workspace:
             ```
         """
         client = self._require_api_client()
-        raw = client.update_feature_flag(
-            flag_id, params.model_dump(mode="json", exclude_unset=True)
-        )
+        body = params.model_dump(mode="json", exclude_unset=True)
+        ruleset = body.get("ruleset")
+        if isinstance(ruleset, dict) and "test" not in ruleset:
+            current = client.get_feature_flag(flag_id).get("ruleset")
+            if isinstance(current, dict) and current.get("test") is not None:
+                body["ruleset"] = {**ruleset, "test": current["test"]}
+        raw = client.update_feature_flag(flag_id, body)
         if raw is None:
             raise MixpanelHeadlessError(
                 "API returned empty response for update_feature_flag",
