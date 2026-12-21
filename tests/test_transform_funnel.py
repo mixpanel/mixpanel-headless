@@ -338,6 +338,53 @@ class TestExtractFunnelStepsFromSeries:
         assert "Signup" in events
         assert "Purchase" in events
 
+    def test_non_prefixed_step_names_keep_response_order(self) -> None:
+        """Custom step labels keep the order the response lists them in."""
+        series = {
+            "Funnel": {
+                "count": {
+                    "Signup": {"all": 100},
+                    "Checkout": {"all": 40},
+                    "Purchase": {"all": 10},
+                },
+            }
+        }
+
+        events = [s["event"] for s in _extract_funnel_steps_from_series(series)]
+
+        assert events == ["Signup", "Checkout", "Purchase"]
+
+    def test_alternative_step_labels_sort_by_their_step_number(self) -> None:
+        """A label such as ``"2A or 2B"`` sorts at step 2, keeping its whole label."""
+        series = {
+            "Funnel": {
+                "count": {
+                    "1. Viewed": {"all": 100},
+                    "10. Paid": {"all": 1},
+                    "2A or 2B": {"all": 50},
+                    "3. Cart": {"all": 20},
+                },
+            }
+        }
+
+        events = [s["event"] for s in _extract_funnel_steps_from_series(series)]
+
+        assert events == ["Viewed", "2A or 2B", "Cart", "Paid"]
+
+    def test_breakdown_value_named_count_is_not_the_overall_funnel(self) -> None:
+        """With no ``$overall``, a breakdown value ``"count"`` isn't read as metrics."""
+        series = {
+            "Funnel": {
+                "count": _metrics(100, 10),
+                "other": _metrics(300, 40),
+            }
+        }
+
+        events = [s["event"] for s in _extract_funnel_steps_from_series(series)]
+
+        # Before, the steps were named after the segment's metrics.
+        assert "step_conv_ratio" not in events
+
     def test_insights_format_scalar_step_data(self) -> None:
         """Scalar metric values (not wrapped in {"all": val}) are returned directly."""
         series = {
@@ -356,10 +403,11 @@ class TestExtractFunnelStepsFromSeries:
         assert result[1]["count"] == 120
 
     def test_insights_format_non_dict_count_returns_empty(self) -> None:
-        """Non-dict count data returns empty list."""
+        """Non-dict count data is not a metrics dict: warn and return empty."""
         series = {"Funnel": {"count": "not a dict"}}
 
-        result = _extract_funnel_steps_from_series(series)
+        with pytest.warns(UserWarning, match="unrecognized format"):
+            result = _extract_funnel_steps_from_series(series)
 
         assert result == []
 
@@ -513,6 +561,63 @@ class TestExtractFunnelSegmentsFromSeries:
         }
 
         assert _extract_funnel_segments_from_series(series) == {}
+
+    def test_levels_without_overall_are_walked(self) -> None:
+        """``$overall`` is not guaranteed at any level; nodes are told apart by content."""
+        series = {
+            "Viewed through Purchased": {
+                "iOS": {"PayPal": _metrics(100, 10), "$other": _metrics(50, 5)},
+                "Android": _metrics(600, 50),
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert set(segments) == {"iOS / PayPal", "iOS / $other", "Android"}
+        assert [s["count"] for s in segments["iOS / $other"]] == [50, 5]
+
+    def test_nested_value_named_count_without_overall(self) -> None:
+        """A level holding a ``"count"`` value is a level even with no subtotal."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                "iOS": {"count": _metrics(100, 10), "other": _metrics(300, 40)},
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert set(segments) == {"iOS / count", "iOS / other"}
+
+    @pytest.mark.parametrize(
+        "key",
+        ["$other", "undefined", "$non_numeric_values", "$empty_list", "$else"],
+    )
+    def test_special_segment_keys_are_segments(self, key: str) -> None:
+        """The server's special breakdown buckets are kept as segments."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                key: _metrics(10, 1),
+            }
+        }
+
+        assert [
+            s["count"] for s in _extract_funnel_segments_from_series(series)[key]
+        ] == [10, 1]
+
+    def test_extra_metric_keys_are_tolerated(self) -> None:
+        """``p_value`` and ``property_sum`` / ``property_avg`` don't break a segment."""
+        metrics = _metrics(600, 50)
+        metrics["p_value"] = {"1. Viewed": {"all": None}, "2. Purchased": {"all": 0.03}}
+        metrics["property_sum"] = {"2. Purchased": {"all": 1234.5}}
+        series = {
+            "Viewed through Purchased": {"$overall": _metrics(1000, 100), "A": metrics}
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert [s["count"] for s in segments["A"]] == [600, 50]
 
     @pytest.mark.parametrize("series", [None, [], "x", 3, {}, {"steps": []}])
     def test_other_shapes_have_no_segments(self, series: Any) -> None:
