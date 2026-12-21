@@ -381,6 +381,21 @@ result = ws.query_funnel(
 )
 ```
 
+With a breakdown, `result.segments` maps each segment to its own steps, and
+`result.df` gains a leading `segment` column with one row per segment and
+step. `result.steps` and `result.overall_conversion_rate` still describe the
+overall funnel. With two or more breakdowns, segment names join the values
+with `" / "` (for example `"iOS / PayPal"`). So that two different paths
+never share a name, a `/` inside a nested value is written `\/` and a
+backslash `\\`: values `"North / West"` and `"Paid"` become
+`"North \/ West / Paid"`. A single breakdown keeps its values as they are.
+
+```python
+result = ws.query_funnel(["Signup", "Purchase"], group_by="platform")
+last = result.df.groupby("segment").last()
+print(last["overall_conv_ratio"].sort_values(ascending=False))
+```
+
 ### Cohort Breakdowns
 
 Segment funnel results by cohort membership:

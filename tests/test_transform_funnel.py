@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from mixpanel_headless._internal.services.live_query import (
+    _extract_funnel_segments_from_series,
     _extract_funnel_steps_from_series,
     _transform_funnel_result,
 )
@@ -47,6 +48,62 @@ _MOCK_RESPONSE: dict[str, Any] = {
 }
 
 _BOOKMARK_PARAMS: dict[str, Any] = {"sections": {}, "displayOptions": {}}
+
+
+def _metrics(viewed: int, purchased: int) -> dict[str, Any]:
+    """Build one segment's metrics in the insights funnel response shape.
+
+    Mirrors a live ``query_funnel(..., group_by=...)`` response: each metric
+    maps the numbered step name to ``{"all": value}``.
+
+    Args:
+        viewed: Count at step 1.
+        purchased: Count at step 2.
+
+    Returns:
+        A metrics dict for a two-step funnel.
+    """
+    rate = purchased / viewed
+    return {
+        "count": {"1. Viewed": {"all": viewed}, "2. Purchased": {"all": purchased}},
+        "step_conv_ratio": {"1. Viewed": {"all": 1.0}, "2. Purchased": {"all": rate}},
+        "overall_conv_ratio": {
+            "1. Viewed": {"all": 1.0},
+            "2. Purchased": {"all": rate},
+        },
+        "avg_time": {"1. Viewed": {"all": None}, "2. Purchased": {"all": 600}},
+        "avg_time_from_start": {
+            "1. Viewed": {"all": None},
+            "2. Purchased": {"all": 600},
+        },
+    }
+
+
+# One breakdown property (group_by="$os"), as the insights API returns it.
+_ONE_LEVEL_SERIES: dict[str, Any] = {
+    "Viewed through Purchased": {
+        "$overall": _metrics(1000, 100),
+        "Android": _metrics(600, 50),
+        "iOS": _metrics(400, 50),
+    }
+}
+
+# Two breakdown properties (group_by=["$os", "Payment Method"]): each first-
+# level segment holds its own "$overall" subtotal and second-level segments.
+_TWO_LEVEL_SERIES: dict[str, Any] = {
+    "Viewed through Purchased": {
+        "$overall": _metrics(1000, 100),
+        "Android": {
+            "$overall": _metrics(600, 50),
+            "PayPal": _metrics(200, 20),
+            "Credit card": _metrics(400, 30),
+        },
+        "iOS": {
+            "$overall": _metrics(400, 50),
+            "PayPal": _metrics(100, 10),
+        },
+    }
+}
 
 
 # =============================================================================
@@ -281,6 +338,53 @@ class TestExtractFunnelStepsFromSeries:
         assert "Signup" in events
         assert "Purchase" in events
 
+    def test_non_prefixed_step_names_keep_response_order(self) -> None:
+        """Custom step labels keep the order the response lists them in."""
+        series = {
+            "Funnel": {
+                "count": {
+                    "Signup": {"all": 100},
+                    "Checkout": {"all": 40},
+                    "Purchase": {"all": 10},
+                },
+            }
+        }
+
+        events = [s["event"] for s in _extract_funnel_steps_from_series(series)]
+
+        assert events == ["Signup", "Checkout", "Purchase"]
+
+    def test_alternative_step_labels_sort_by_their_step_number(self) -> None:
+        """A label such as ``"2A or 2B"`` sorts at step 2, keeping its whole label."""
+        series = {
+            "Funnel": {
+                "count": {
+                    "1. Viewed": {"all": 100},
+                    "10. Paid": {"all": 1},
+                    "2A or 2B": {"all": 50},
+                    "3. Cart": {"all": 20},
+                },
+            }
+        }
+
+        events = [s["event"] for s in _extract_funnel_steps_from_series(series)]
+
+        assert events == ["Viewed", "2A or 2B", "Cart", "Paid"]
+
+    def test_breakdown_value_named_count_is_not_the_overall_funnel(self) -> None:
+        """With no ``$overall``, a breakdown value ``"count"`` isn't read as metrics."""
+        series = {
+            "Funnel": {
+                "count": _metrics(100, 10),
+                "other": _metrics(300, 40),
+            }
+        }
+
+        events = [s["event"] for s in _extract_funnel_steps_from_series(series)]
+
+        # Before, the steps were named after the segment's metrics.
+        assert "step_conv_ratio" not in events
+
     def test_insights_format_scalar_step_data(self) -> None:
         """Scalar metric values (not wrapped in {"all": val}) are returned directly."""
         series = {
@@ -299,10 +403,11 @@ class TestExtractFunnelStepsFromSeries:
         assert result[1]["count"] == 120
 
     def test_insights_format_non_dict_count_returns_empty(self) -> None:
-        """Non-dict count data returns empty list."""
+        """Non-dict count data is not a metrics dict: warn and return empty."""
         series = {"Funnel": {"count": "not a dict"}}
 
-        result = _extract_funnel_steps_from_series(series)
+        with pytest.warns(UserWarning, match="unrecognized format"):
+            result = _extract_funnel_steps_from_series(series)
 
         assert result == []
 
@@ -333,6 +438,191 @@ class TestExtractFunnelStepsFromSeries:
 # =============================================================================
 # TestTransformFunnelResult (T020)
 # =============================================================================
+
+
+class TestExtractFunnelSegmentsFromSeries:
+    """Per-segment step lists from a group_by funnel response."""
+
+    def test_one_level_breakdown(self) -> None:
+        """Each breakdown value becomes a segment; ``$overall`` is not one."""
+        segments = _extract_funnel_segments_from_series(_ONE_LEVEL_SERIES)
+
+        assert set(segments) == {"Android", "iOS"}
+        android = segments["Android"]
+        assert [s["event"] for s in android] == ["Viewed", "Purchased"]
+        assert [s["count"] for s in android] == [600, 50]
+        assert android[1]["overall_conv_ratio"] == pytest.approx(50 / 600)
+
+    def test_two_level_breakdown_keys_join_the_path(self) -> None:
+        """Nested segments are keyed ``"<level 1> / <level 2>"``, leaves only."""
+        segments = _extract_funnel_segments_from_series(_TWO_LEVEL_SERIES)
+
+        assert set(segments) == {
+            "Android / PayPal",
+            "Android / Credit card",
+            "iOS / PayPal",
+        }
+        assert [s["count"] for s in segments["Android / Credit card"]] == [400, 30]
+
+    def test_nested_value_named_count_is_still_walked(self) -> None:
+        """A second-level value ``"count"`` doesn't make its parent a leaf."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                "iOS": {
+                    "$overall": _metrics(400, 50),
+                    "count": _metrics(100, 10),
+                    "other": _metrics(300, 40),
+                },
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert set(segments) == {"iOS / count", "iOS / other"}
+        assert [s["count"] for s in segments["iOS / count"]] == [100, 10]
+        assert [s["count"] for s in segments["iOS / other"]] == [300, 40]
+
+    def test_one_level_value_named_count_is_a_segment(self) -> None:
+        """A first-level value ``"count"`` is an ordinary segment."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                "count": _metrics(600, 50),
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert [s["count"] for s in segments["count"]] == [600, 50]
+
+    def test_nested_values_containing_the_separator_do_not_collide(self) -> None:
+        """``("North / West", "Paid")`` and ``("North", "West / Paid")`` stay apart."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                "North / West": {
+                    "$overall": _metrics(500, 50),
+                    "Paid": _metrics(500, 50),
+                },
+                "North": {
+                    "$overall": _metrics(500, 50),
+                    "West / Paid": _metrics(250, 25),
+                },
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert len(segments) == 2
+        assert [s["count"] for s in segments["North \\/ West / Paid"]] == [500, 50]
+        assert [s["count"] for s in segments["North / West \\/ Paid"]] == [250, 25]
+
+    def test_nested_values_escape_backslashes(self) -> None:
+        """A literal backslash is escaped, so ``"a\\/"`` can't fake an escape."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                "a\\": {"$overall": _metrics(500, 50), "/ b": _metrics(500, 50)},
+                "a": {"$overall": _metrics(500, 50), "\\/ b": _metrics(250, 25)},
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert set(segments) == {"a\\\\ / \\/ b", "a / \\\\\\/ b"}
+
+    def test_one_level_values_are_not_escaped(self) -> None:
+        """With one breakdown, keys are the raw values, slashes included."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                "https://example.com/a": _metrics(600, 50),
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert set(segments) == {"https://example.com/a"}
+
+    def test_unsegmented_response_has_no_segments(self) -> None:
+        """A funnel without group_by yields no segments."""
+        series = {"Viewed through Purchased": _metrics(1000, 100)}
+
+        assert _extract_funnel_segments_from_series(series) == {}
+
+    def test_trends_response_has_no_segments(self) -> None:
+        """A trends-mode response (dates, not metrics) yields no segments."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": {"2023-05-01T00:00:00-07:00": 0.1},
+                "Android": {"2023-05-01T00:00:00-07:00": 0.08},
+            }
+        }
+
+        assert _extract_funnel_segments_from_series(series) == {}
+
+    def test_levels_without_overall_are_walked(self) -> None:
+        """``$overall`` is not guaranteed at any level; nodes are told apart by content."""
+        series = {
+            "Viewed through Purchased": {
+                "iOS": {"PayPal": _metrics(100, 10), "$other": _metrics(50, 5)},
+                "Android": _metrics(600, 50),
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert set(segments) == {"iOS / PayPal", "iOS / $other", "Android"}
+        assert [s["count"] for s in segments["iOS / $other"]] == [50, 5]
+
+    def test_nested_value_named_count_without_overall(self) -> None:
+        """A level holding a ``"count"`` value is a level even with no subtotal."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                "iOS": {"count": _metrics(100, 10), "other": _metrics(300, 40)},
+            }
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert set(segments) == {"iOS / count", "iOS / other"}
+
+    @pytest.mark.parametrize(
+        "key",
+        ["$other", "undefined", "$non_numeric_values", "$empty_list", "$else"],
+    )
+    def test_special_segment_keys_are_segments(self, key: str) -> None:
+        """The server's special breakdown buckets are kept as segments."""
+        series = {
+            "Viewed through Purchased": {
+                "$overall": _metrics(1000, 100),
+                key: _metrics(10, 1),
+            }
+        }
+
+        assert [
+            s["count"] for s in _extract_funnel_segments_from_series(series)[key]
+        ] == [10, 1]
+
+    def test_extra_metric_keys_are_tolerated(self) -> None:
+        """``p_value`` and ``property_sum`` / ``property_avg`` don't break a segment."""
+        metrics = _metrics(600, 50)
+        metrics["p_value"] = {"1. Viewed": {"all": None}, "2. Purchased": {"all": 0.03}}
+        metrics["property_sum"] = {"2. Purchased": {"all": 1234.5}}
+        series = {
+            "Viewed through Purchased": {"$overall": _metrics(1000, 100), "A": metrics}
+        }
+
+        segments = _extract_funnel_segments_from_series(series)
+
+        assert [s["count"] for s in segments["A"]] == [600, 50]
+
+    @pytest.mark.parametrize("series", [None, [], "x", 3, {}, {"steps": []}])
+    def test_other_shapes_have_no_segments(self, series: Any) -> None:
+        """Lists, scalars and legacy shapes yield no segments."""
+        assert _extract_funnel_segments_from_series(series) == {}
 
 
 class TestTransformFunnelResult:
@@ -522,3 +812,23 @@ class TestTransformFunnelResult:
         result = _transform_funnel_result(raw, _BOOKMARK_PARAMS)
 
         assert result.series is segmented_series
+
+
+class TestTransformFunnelResultSegments:
+    """``_transform_funnel_result`` keeps the breakdown of a group_by funnel."""
+
+    def test_segments_populated_and_overall_kept(self) -> None:
+        """Segments carry the breakdown; ``steps_data`` stays the overall funnel."""
+        raw = {**_MOCK_RESPONSE, "series": _ONE_LEVEL_SERIES}
+
+        result = _transform_funnel_result(raw, _BOOKMARK_PARAMS)
+
+        assert set(result.segments) == {"Android", "iOS"}
+        assert [s["count"] for s in result.steps_data] == [1000, 100]
+        assert result.overall_conversion_rate == pytest.approx(0.1)
+
+    def test_unsegmented_result_has_empty_segments(self) -> None:
+        """Without group_by, ``segments`` is empty."""
+        result = _transform_funnel_result(_MOCK_RESPONSE, _BOOKMARK_PARAMS)
+
+        assert result.segments == {}

@@ -47,6 +47,9 @@ if TYPE_CHECKING:
 _STEP_PREFIX_RE = re.compile(r"^(\d+)\.\s*(.+)$")
 """Matches step names like ``"1. Signup"`` and captures (index, event_name)."""
 
+_STEP_NUMBER_RE = re.compile(r"^(\d+)")
+"""Matches the step number that starts a label such as ``"2A or 2B"``."""
+
 DEFAULT_SEGMENTATION_LIMIT = 3000
 """Segments returned per query when the caller does not ask for more.
 
@@ -424,18 +427,16 @@ def _extract_funnel_steps_from_series(
         if not isinstance(value, dict):
             continue
         # Direct metrics format (no group_by, mode=steps)
-        if "count" in value:
+        if _is_funnel_metrics(value):
             funnel_data = value
             break
         # Segmented format (group_by): look for $overall
-        if "$overall" in value:
-            overall_val = value["$overall"]
-            if isinstance(overall_val, dict) and "count" in overall_val:
-                funnel_data = overall_val
-                break
+        if _is_funnel_metrics(value.get("$overall")):
+            funnel_data = value["$overall"]
+            break
         # Trends format: look for first date-like key with metrics
         for _sub_key, sub_val in value.items():
-            if isinstance(sub_val, dict) and "count" in sub_val:
+            if _is_funnel_metrics(sub_val):
                 funnel_data = sub_val
                 break
         if funnel_data is not None:
@@ -451,25 +452,45 @@ def _extract_funnel_steps_from_series(
             )
         return []
 
+    return _steps_from_metrics(funnel_data)
+
+
+def _steps_from_metrics(funnel_data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Pivot one funnel's metrics dict into a list of step dicts.
+
+    ``funnel_data`` maps each metric (``count``, ``step_conv_ratio``, ...)
+    to ``{"<n>. <event>": {"all": value}}``, as in one segment of an
+    insights funnel response.
+
+    Args:
+        funnel_data: Metrics dict for the overall funnel or one segment.
+
+    Returns:
+        Step dicts ordered by step number, with keys ``event``, ``count``,
+        ``step_conv_ratio``, ``overall_conv_ratio``, ``avg_time``,
+        ``avg_time_from_start``.
+    """
     # Extract step names from the "count" metric (always present)
     count_data = funnel_data.get("count", {})
     if not isinstance(count_data, dict):
         return []
 
-    # Step names are like "1. Signup", "2. Purchase" — sort by numeric prefix
-    # to handle 10+ steps correctly (lexicographic sort would put "10." before "2.")
+    # Step names are like "1. Signup", "2. Purchase", or "2A or 2B" for a step
+    # with alternatives — sort by the leading step number to handle 10+ steps
+    # correctly (lexicographic sort would put "10." before "2."). Custom
+    # labels have no number; the stable sort keeps them in response order.
 
-    def _step_sort_key(name: str) -> tuple[int, str]:
-        """Sort funnel step names by their numeric prefix.
+    def _step_sort_key(name: str) -> int:
+        """Sort funnel step names by their leading step number.
 
         Args:
-            name: Step name such as ``"2. Purchase"``.
+            name: Step name such as ``"2. Purchase"`` or ``"2A or 2B"``.
 
         Returns:
-            ``(prefix, name)``; names without a prefix sort last.
+            The step number; names without one sort last.
         """
-        m = _STEP_PREFIX_RE.match(name)
-        return (int(m.group(1)), name) if m else (2**31, name)
+        m = _STEP_NUMBER_RE.match(name)
+        return int(m.group(1)) if m else 2**31
 
     step_names = sorted(count_data.keys(), key=_step_sort_key)
 
@@ -508,6 +529,122 @@ def _extract_funnel_steps_from_series(
         )
 
     return result
+
+
+_SEGMENT_PATH_SEP = " / "
+"""Joins nested breakdown values into one segment key, e.g. ``"iOS / PayPal"``."""
+
+
+def _extract_funnel_segments_from_series(
+    series: Any,
+) -> dict[str, list[dict[str, Any]]]:
+    """Extract per-segment step lists from a ``group_by`` funnel response.
+
+    With one breakdown property the insights API returns
+    ``{funnel: {"$overall": metrics, "<value>": metrics, ...}}``. Each extra
+    property nests one level deeper, and every nested level carries its own
+    ``"$overall"`` subtotal::
+
+        {funnel: {"$overall": metrics,
+                  "iOS": {"$overall": metrics, "PayPal": metrics, ...}}}
+
+    Only the leaves become segments; the overall funnel and the subtotals
+    stay in ``series`` (the overall funnel is also ``steps_data``). With one
+    breakdown property a segment's key is its raw value. With more, the key
+    joins the path with ``" / "`` after escaping each value (``\\`` becomes
+    ``\\\\`` and ``/`` becomes ``\\/``), so two different paths never share
+    a key. The ``"$overall"`` subtotal is not guaranteed at any level (the
+    ``$other`` bucket has none), so a node is told apart by its contents:
+    it is a leaf when it is a metrics dict (see ``_is_funnel_metrics``),
+    and a deeper level otherwise. A breakdown value named ``"count"`` is
+    therefore still walked. Special buckets (``$other``, ``undefined``,
+    ``$non_numeric_values``, ...) are segments like any other value.
+    Responses without a breakdown, and trends-mode responses, whose
+    segments hold dates rather than metrics, yield no segments.
+
+    Args:
+        series: Raw series data from an insights funnel response.
+
+    Returns:
+        Mapping of segment key to its step dicts, in response order. Empty
+        when the response is not a metrics breakdown.
+    """
+    if not isinstance(series, dict):
+        return {}
+    funnel = next((v for v in series.values() if isinstance(v, dict)), None)
+    if funnel is None or _is_funnel_metrics(funnel):
+        return {}
+
+    leaves: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+
+    def _walk(node: dict[str, Any], path: tuple[str, ...]) -> None:
+        """Collect leaf segments under ``node``.
+
+        Args:
+            node: A breakdown level: segment values mapped to metrics, or to
+                a deeper level.
+            path: Breakdown values leading to ``node``.
+        """
+        for key, value in node.items():
+            if key == "$overall" or not isinstance(value, dict):
+                continue
+            if _is_funnel_metrics(value):
+                leaves.append(((*path, key), value))
+            else:
+                _walk(value, (*path, key))
+
+    _walk(funnel, ())
+    nested = any(len(path) > 1 for path, _ in leaves)
+    return {
+        _segment_key(path, escape=nested): _steps_from_metrics(metrics)
+        for path, metrics in leaves
+    }
+
+
+def _segment_key(path: tuple[str, ...], *, escape: bool) -> str:
+    """Build the segment key for one breakdown path.
+
+    Args:
+        path: Breakdown values from the outermost property inward.
+        escape: Escape ``\\`` and ``/`` in each value before joining, so
+            that joined keys are unambiguous.
+
+    Returns:
+        The values joined with ``" / "``.
+
+    Example:
+        ```python
+        _segment_key(("iOS", "PayPal"), escape=True)
+        # "iOS / PayPal"
+        _segment_key(("North / West", "Paid"), escape=True)
+        # "North \\/ West / Paid"
+        ```
+    """
+    if escape:
+        path = tuple(v.replace("\\", "\\\\").replace("/", "\\/") for v in path)
+    return _SEGMENT_PATH_SEP.join(path)
+
+
+def _is_funnel_metrics(value: Any) -> bool:
+    """Tell whether ``value`` is one funnel's metrics dict.
+
+    A metrics dict maps ``count`` to ``{step: {"all": n}}`` (or to bare
+    values). A breakdown level whose value is named ``"count"`` maps it to a
+    whole metrics dict instead, whose values are dicts without ``"all"``,
+    so the two can't be confused.
+
+    Args:
+        value: Any node from a funnel response.
+
+    Returns:
+        ``True`` for a dict whose ``count`` maps step names to values.
+    """
+    if not isinstance(value, dict):
+        return False
+    count = value.get("count")
+    return isinstance(count, dict) and all(
+        not isinstance(step, dict) or "all" in step for step in count.values()
+    )
 
 
 def _transform_funnel_result(
@@ -559,6 +696,7 @@ def _transform_funnel_result(
         from_date=date_range.get("from_date", ""),
         to_date=date_range.get("to_date", ""),
         steps_data=steps_data,
+        segments=_extract_funnel_segments_from_series(series),
         series=series,
         params=bookmark_params,
         meta=raw.get("meta", {}),
