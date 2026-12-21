@@ -997,7 +997,7 @@ Timeline annotations mark important events (releases, incidents, campaigns) on y
     mp annotations list
 
     # Filter by date range
-    mp annotations list --from-date 2025-01-01 --to-date 2025-03-31
+    mp annotations list --from 2025-01-01 --to 2025-03-31
 
     # Filter by tags
     mp annotations list --tags 1,2
@@ -1006,13 +1006,23 @@ Timeline annotations mark important events (releases, incidents, campaigns) on y
 ### Create an Annotation
 
 !!! note "Date Format"
-    Annotation dates must use `%Y-%m-%d %H:%M:%S` format (e.g., `"2025-03-31 00:00:00"`).
+    The date is wall-clock time in the project's timezone. These forms are
+    accepted, with seconds optional:
+
+    - `2025-03-31`, which is stored as midnight (`2025-03-31 00:00:00`)
+    - `2025-03-31 14:30:00`
+    - `2025-03-31T14:30:00`
+
+    The date is sent to the API as `%Y-%m-%d %H:%M:%S`, the only form the API
+    accepts. A date with a UTC offset (`Z`, `-05:00`) or one that is not a
+    real date is rejected before the request, with the accepted forms in the
+    error.
 
 === "Python"
 
     ```python
     annotation = ws.create_annotation(mp.CreateAnnotationParams(
-        date="2025-03-31 00:00:00",
+        date="2025-03-31",
         description="v2.5 release",
         tags=[1],  # Optional tag IDs
     ))
@@ -1023,7 +1033,7 @@ Timeline annotations mark important events (releases, incidents, campaigns) on y
 
     ```bash
     mp annotations create \
-        --date "2025-03-31 00:00:00" \
+        --date 2025-03-31 \
         --description "v2.5 release" \
         --tags 1
     ```

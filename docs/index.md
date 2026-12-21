@@ -174,7 +174,7 @@ mp cohorts create --name "Power Users"
 mp flags list
 mp experiments list
 mp alerts list
-mp annotations list --from-date 2025-01-01
+mp annotations list --from 2025-01-01
 mp webhooks list
 
 # Data governance

@@ -216,7 +216,7 @@ class TestCreateAnnotationParams:
         params = CreateAnnotationParams(
             date="2026-03-31", description="Test annotation"
         )
-        assert params.date == "2026-03-31"
+        assert params.date == "2026-03-31 00:00:00"
         assert params.description == "Test annotation"
 
     def test_optional_fields_none(self) -> None:
@@ -242,7 +242,7 @@ class TestCreateAnnotationParams:
         data = params.model_dump(exclude_none=True)
         assert "tags" not in data
         assert "user_id" not in data
-        assert data["date"] == "2026-03-31"
+        assert data["date"] == "2026-03-31 00:00:00"
         assert data["description"] == "Test"
 
     def test_exclude_none_keeps_set_fields(self) -> None:
@@ -260,6 +260,52 @@ class TestCreateAnnotationParams:
         """CreateAnnotationParams raises for missing required fields."""
         with pytest.raises(ValidationError):
             CreateAnnotationParams(date="2026-03-31")  # type: ignore[call-arg]
+
+    @pytest.mark.parametrize(
+        ("given", "sent"),
+        [
+            ("2026-03-31", "2026-03-31 00:00:00"),
+            ("2026-03-31 14:05:09", "2026-03-31 14:05:09"),
+            ("2026-03-31T14:05:09", "2026-03-31 14:05:09"),
+            ("2026-03-31 14:05", "2026-03-31 14:05:00"),
+            ("2026-03-31T14:05", "2026-03-31 14:05:00"),
+            ("  2026-03-31  ", "2026-03-31 00:00:00"),
+            ("0001-01-01", "0001-01-01 00:00:00"),
+            ("0999-12-31T23:59", "0999-12-31 23:59:00"),
+        ],
+    )
+    def test_date_normalized_to_api_format(self, given: str, sent: str) -> None:
+        """A date, or a date and time with a space or ``T``, becomes ``%Y-%m-%d %H:%M:%S``.
+
+        The annotations API rejects ``2026-03-31`` and ``2026-03-31T00:00:00``
+        and accepts only ``2026-03-31 00:00:00``.
+        """
+        params = CreateAnnotationParams(date=given, description="x")
+        assert params.date == sent
+
+    @pytest.mark.parametrize(
+        "given",
+        [
+            "2026/03/31",
+            "03/31/2026",
+            "2026-13-01",
+            "2026-02-30",
+            "0000-01-01",
+            "2026-03-31 25:00:00",
+            "2026-03-31T14:05:09Z",
+            "2026-03-31T14:05:09-05:00",
+            "2026-03-31 14:05:09.123",
+            "",
+            "yesterday",
+        ],
+    )
+    def test_unsupported_date_rejected_with_accepted_formats(self, given: str) -> None:
+        """A date the API cannot take fails locally and names the accepted formats."""
+        with pytest.raises(ValidationError) as exc:
+            CreateAnnotationParams(date=given, description="x")
+        message = str(exc.value)
+        assert "YYYY-MM-DD" in message
+        assert "YYYY-MM-DD HH:MM:SS" in message
 
 
 # =============================================================================

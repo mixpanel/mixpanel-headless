@@ -18,6 +18,23 @@ may include API changes.
   choices in `--help` as `<json|table|…>` instead of `[json|table|…]`.
   The minimum Typer version rises from 0.12 to 0.19, the first release
   that supports `Literal` options.
+- A 401 from an OAuth account no longer says "Check username, secret, and
+  project_id", which applies only to service accounts. Mixpanel's raw event
+  export accepts only service-account credentials and refuses every OAuth
+  login, so `stream_events()` with an `oauth_browser` or `oauth_token`
+  account now says that a service account is required and how to add one.
+  Elsewhere, a 401 for an `oauth_browser` account suggests
+  `mp account login <name>`, and one for an `oauth_token` account asks for
+  a current token. Service-account messages are unchanged.
+- `CreateAnnotationParams.date` and `mp annotations create --date` accept
+  `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, and the ISO `YYYY-MM-DDTHH:MM:SS`,
+  with seconds optional, and send the API the `YYYY-MM-DD HH:MM:SS` form it
+  requires. Before, the CLI help said "ISO format", but the API rejected
+  both a bare date and the ISO `T` form with `not a valid value for
+  dictionary value @ data['date']`. A date with a UTC offset, or one that is
+  not a real date, now fails before the request with the accepted forms in
+  the message, and the CLI exits 3 with an argument error. A bare date is
+  stored as `YYYY-MM-DD 00:00:00`.
 
 ## 0.6.0 — 2026-12-15
 

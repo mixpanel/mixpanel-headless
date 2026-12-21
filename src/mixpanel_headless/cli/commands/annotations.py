@@ -18,7 +18,9 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
+import pydantic
 import typer
+from rich.markup import escape as rich_escape
 
 from mixpanel_headless.cli.options import FormatOption, JqOption
 from mixpanel_headless.cli.utils import (
@@ -108,7 +110,13 @@ def annotations_create(
     ctx: typer.Context,
     date: Annotated[
         str,
-        typer.Option("--date", help="Annotation date (ISO format, required)."),
+        typer.Option(
+            "--date",
+            help=(
+                "Annotation date in the project's timezone: YYYY-MM-DD, "
+                "YYYY-MM-DD HH:MM:SS, or YYYY-MM-DDTHH:MM:SS (seconds optional)."
+            ),
+        ),
     ],
     description: Annotated[
         str,
@@ -132,7 +140,7 @@ def annotations_create(
 
     Args:
         ctx: Typer context with global options.
-        date: Annotation date (ISO format, required).
+        date: Annotation date (``YYYY-MM-DD`` or with a time; see ``--help``).
         description: Annotation text (required).
         tags: Comma-separated tag IDs.
         user_id: Creator user ID.
@@ -151,7 +159,18 @@ def annotations_create(
     if user_id is not None:
         kwargs["user_id"] = user_id
 
-    params = CreateAnnotationParams(**kwargs)
+    try:
+        params = CreateAnnotationParams(**kwargs)
+    except pydantic.ValidationError as exc:
+        # Report the user's bad input as an argument error; ``handle_errors``
+        # would otherwise label a ValidationError as an API response problem.
+        for error in exc.errors():
+            field = ".".join(str(part) for part in error["loc"])
+            # A validator's ValueError is in ``ctx``; its text lacks pydantic's
+            # "Value error, " prefix.
+            reason = str(error.get("ctx", {}).get("error", error["msg"]))
+            err_console.print(f"[red]Invalid --{field}:[/red] {rich_escape(reason)}")
+        raise typer.Exit(code=ExitCode.INVALID_ARGS) from None
     workspace = get_workspace(ctx)
     with status_spinner(ctx, "Creating annotation..."):
         result = workspace.create_annotation(params)
